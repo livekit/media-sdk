@@ -233,3 +233,103 @@ func TestSessionEvictsIdleStreams(t *testing.T) {
 	require.NoError(t, sess.Close())
 	wg.Wait()
 }
+
+// Packets that fail authentication must not create streams, so a sender without the keys
+// cannot evict legitimate readers by spoofing new SSRCs once the session is at MaxReadStreams.
+func TestSessionUnauthenticatedSSRCsDoNotEvict(t *testing.T) {
+	keys := srtp.SessionKeys{
+		LocalMasterKey:   make([]byte, 16),
+		LocalMasterSalt:  make([]byte, 14),
+		RemoteMasterKey:  make([]byte, 16),
+		RemoteMasterSalt: make([]byte, 14),
+	}
+	conf := &Config{Profile: srtp.ProtectionProfileAes128CmHmacSha1_80, Keys: keys}
+
+	cli, srv := net.Pipe()
+	log := logger.GetLogger()
+	sender, err := NewSession(log, cli, conf)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sender.Close() })
+	sess, err := NewSession(log, srv, conf)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sess.Close() })
+
+	w, err := sender.OpenWriteStream()
+	require.NoError(t, err)
+
+	var (
+		wg   sync.WaitGroup
+		mu   sync.Mutex
+		eofs int
+	)
+	accepted := make(chan uint32, 64)
+	go func() {
+		for {
+			r, ssrc, err := sess.AcceptStream()
+			if err != nil {
+				return
+			}
+			wg.Go(func() {
+				var h prtp.Header
+				buf := make([]byte, rtp.MTUSize)
+				for {
+					if _, err := r.ReadRTP(&h, buf); err != nil {
+						if err == io.EOF {
+							mu.Lock()
+							eofs++
+							mu.Unlock()
+						}
+						return
+					}
+				}
+			})
+			accepted <- ssrc
+		}
+	}()
+
+	payload := make([]byte, 160)
+	for i := range rtp.MaxReadStreams {
+		ssrc := uint32(0x1000 + i)
+		_, err := w.WriteRTP(&prtp.Header{Version: 2, PayloadType: 8, SequenceNumber: uint16(i), SSRC: ssrc}, payload)
+		require.NoError(t, err)
+		select {
+		case got := <-accepted:
+			require.Equal(t, ssrc, got)
+		case <-time.After(time.Second):
+			t.Fatalf("stream %d was not accepted", i)
+		}
+	}
+
+	// Forge packets for new SSRCs with a key the receiver doesn't have.
+	badKey := make([]byte, 16)
+	badKey[0] = 1
+	forger, err := srtp.CreateContext(badKey, make([]byte, 14), srtp.ProtectionProfileAes128CmHmacSha1_80)
+	require.NoError(t, err)
+	for i := range 4 * rtp.MaxReadStreams {
+		pkt := &prtp.Packet{
+			Header:  prtp.Header{Version: 2, PayloadType: 8, SequenceNumber: uint16(i), SSRC: uint32(0x9000 + i)},
+			Payload: payload,
+		}
+		raw, err := pkt.Marshal()
+		require.NoError(t, err)
+		enc, err := forger.EncryptRTP(nil, raw, nil)
+		require.NoError(t, err)
+		_, err = cli.Write(enc)
+		require.NoError(t, err)
+	}
+	// net.Pipe is synchronous: once this valid packet is consumed, the forged ones were processed.
+	_, err = w.WriteRTP(&prtp.Header{Version: 2, PayloadType: 8, SequenceNumber: 100, SSRC: 0x1000}, payload)
+	require.NoError(t, err)
+
+	select {
+	case ssrc := <-accepted:
+		t.Fatalf("unauthenticated SSRC %#x was accepted as a stream", ssrc)
+	case <-time.After(50 * time.Millisecond):
+	}
+	mu.Lock()
+	require.Zero(t, eofs, "unauthenticated packets evicted legitimate streams")
+	mu.Unlock()
+
+	require.NoError(t, sess.Close())
+	wg.Wait()
+}
