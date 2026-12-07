@@ -16,8 +16,8 @@ package rtp
 
 import (
 	"encoding/binary"
-	"io"
 	"fmt"
+	"io"
 	"net"
 	"sync"
 	"testing"

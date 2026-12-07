@@ -172,14 +172,7 @@ func (s *session) AcceptStream() (rtp.ReadStream, uint32, error) {
 	var evicted *readStream
 	if len(s.streams) >= rtp.MaxReadStreams {
 		// Same limit as rtp.Session: close the least recently active stream to make room for the new one.
-		i := 0
-		for j, o := range s.streams {
-			if o.lastPacket.Load() < s.streams[i].lastPacket.Load() {
-				i = j
-			}
-		}
-		evicted = s.streams[i]
-		s.streams = slices.Delete(s.streams, i, i+1)
+		evicted = s.removeIdleStreamLocked()
 	}
 	s.streams = append(s.streams, rs)
 	s.mu.Unlock()
@@ -187,6 +180,24 @@ func (s *session) AcceptStream() (rtp.ReadStream, uint32, error) {
 		_ = evicted.r.Close() // its ReadRTP returns io.EOF
 	}
 	return rs, ssrc, nil
+}
+
+// removeIdleStreamLocked removes the least recently active stream from the session and returns it.
+// The caller must close it after releasing s.mu.
+// Must be called with s.mu held.
+func (s *session) removeIdleStreamLocked() *readStream {
+	if len(s.streams) == 0 {
+		return nil
+	}
+	i := 0
+	for j, o := range s.streams {
+		if o.lastPacket.Load() < s.streams[i].lastPacket.Load() {
+			i = j
+		}
+	}
+	r := s.streams[i]
+	s.streams = slices.Delete(s.streams, i, i+1)
+	return r
 }
 
 func (s *session) Close() error {
