@@ -16,6 +16,7 @@ package rtp
 
 import (
 	"encoding/binary"
+	"io"
 	"fmt"
 	"net"
 	"sync"
@@ -166,4 +167,85 @@ func TestSessionZeroCopyHandoff(t *testing.T) {
 	require.NoError(t, verifyErr, "ReadRTP delivered a corrupted packet")
 	require.NotZero(t, delivered, "no packets were delivered")
 	t.Logf("delivered %d/%d packets", delivered, numPackets)
+}
+
+// A peer that sends a new SSRC on (almost) every packet must not grow the session without bound:
+// once MaxReadStreams is reached, the least recently active stream is evicted and its reader gets io.EOF.
+func TestSessionEvictsIdleStreams(t *testing.T) {
+	cli, srv := net.Pipe()
+	t.Cleanup(func() { _ = cli.Close() })
+	sess := NewSession(logger.GetLogger(), srv)
+	t.Cleanup(func() { _ = sess.Close() })
+
+	const streams = 10 * MaxReadStreams
+
+	var (
+		wg      sync.WaitGroup
+		mu      sync.Mutex
+		running int
+		eofs    int
+	)
+	accepted := make(chan uint32, 1)
+	go func() {
+		for {
+			r, ssrc, err := sess.AcceptStream()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			running++
+			mu.Unlock()
+			wg.Go(func() {
+				defer func() {
+					mu.Lock()
+					running--
+					mu.Unlock()
+				}()
+				var h rtp.Header
+				buf := make([]byte, MTUSize)
+				for {
+					if _, err := r.ReadRTP(&h, buf); err != nil {
+						if err == io.EOF {
+							mu.Lock()
+							eofs++
+							mu.Unlock()
+						}
+						return
+					}
+				}
+			})
+			accepted <- ssrc
+		}
+	}()
+
+	for i := range streams {
+		ssrc := uint32(0x1000 + i)
+		_, err := cli.Write(newRTPPacket(t, ssrc, i))
+		require.NoError(t, err)
+		select {
+		case got := <-accepted:
+			require.Equal(t, ssrc, got)
+		case <-time.After(time.Second):
+			t.Fatalf("stream %d was not accepted", i)
+		}
+	}
+
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return running <= MaxReadStreams
+	}, time.Second, 5*time.Millisecond, "readers of evicted streams must return")
+
+	mu.Lock()
+	require.Equal(t, streams-MaxReadStreams, eofs)
+	mu.Unlock()
+
+	// The most recent stream still receives packets.
+	_, err := cli.Write(newRTPPacket(t, 0x1000+streams-1, streams))
+	require.NoError(t, err)
+
+	// Closing the session releases the remaining readers.
+	require.NoError(t, sess.Close())
+	wg.Wait()
+	require.Equal(t, streams, eofs)
 }
