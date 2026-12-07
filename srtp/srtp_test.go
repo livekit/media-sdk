@@ -1,0 +1,120 @@
+// Copyright 2026 LiveKit, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// 	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package srtp
+
+import (
+	"crypto/rand"
+	"io"
+	"net"
+	"testing"
+	"time"
+
+	prtp "github.com/pion/rtp"
+	"github.com/pion/srtp/v3"
+	"github.com/stretchr/testify/require"
+
+	"github.com/livekit/protocol/logger"
+)
+
+// newTestConfigs returns matching SRTP configs for the two ends of a connection.
+func newTestConfigs(t *testing.T) (a, b *Config) {
+	t.Helper()
+	newKey := func(n int) []byte {
+		key := make([]byte, n)
+		_, err := rand.Read(key)
+		require.NoError(t, err)
+		return key
+	}
+	aKey, aSalt := newKey(16), newKey(14)
+	bKey, bSalt := newKey(16), newKey(14)
+	a = &Config{
+		Profile: srtp.ProtectionProfileAes128CmHmacSha1_80,
+		Keys: SessionKeys{
+			LocalMasterKey: aKey, LocalMasterSalt: aSalt,
+			RemoteMasterKey: bKey, RemoteMasterSalt: bSalt,
+		},
+	}
+	b = &Config{
+		Profile: srtp.ProtectionProfileAes128CmHmacSha1_80,
+		Keys: SessionKeys{
+			LocalMasterKey: bKey, LocalMasterSalt: bSalt,
+			RemoteMasterKey: aKey, RemoteMasterSalt: aSalt,
+		},
+	}
+	return a, b
+}
+
+// TestAcceptStreamCloseRace checks that a stream accepted by pion concurrently with session.Close
+// is closed, instead of being tracked after Close has already drained the stream list.
+// Otherwise, its reader blocks in ReadRTP forever.
+func TestAcceptStreamCloseRace(t *testing.T) {
+	recvConn, sendConn := net.Pipe()
+	t.Cleanup(func() {
+		_ = recvConn.Close()
+		_ = sendConn.Close()
+	})
+	recvConf, sendConf := newTestConfigs(t)
+
+	rs, err := NewSession(logger.GetLogger(), recvConn, recvConf)
+	require.NoError(t, err)
+	s := rs.(*session)
+
+	sender, err := srtp.NewSessionSRTP(sendConn, sendConf)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sender.Close() })
+	w, err := sender.OpenWriteStream()
+	require.NoError(t, err)
+
+	// Close the session right after pion accepts the stream, but before we start tracking it.
+	var accepted *srtp.ReadStreamSRTP
+	s.afterAccept = func(r *srtp.ReadStreamSRTP) {
+		accepted = r
+		require.NoError(t, s.Close())
+	}
+
+	_, err = w.WriteRTP(&prtp.Header{
+		Version:        2,
+		PayloadType:    8,
+		SequenceNumber: 1,
+		Timestamp:      160,
+		SSRC:           0x11223344,
+	}, make([]byte, 160))
+	require.NoError(t, err)
+
+	r, ssrc, acceptErr := s.AcceptStream()
+	require.NotNil(t, accepted)
+
+	// The accepted stream must be closed: reads drain buffered packets and then fail.
+	done := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			if _, err := accepted.Read(buf); err != nil {
+				done <- err
+				return
+			}
+		}
+	}()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, io.EOF)
+	case <-time.After(5 * time.Second):
+		t.Fatal("stream accepted during Close was not closed, its reader is blocked")
+	}
+
+	require.ErrorIs(t, acceptErr, io.EOF)
+	require.Nil(t, r)
+	require.Zero(t, ssrc)
+}
