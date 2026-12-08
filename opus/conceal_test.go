@@ -27,6 +27,7 @@ import (
 	"github.com/livekit/protocol/logger"
 
 	"github.com/livekit/media-sdk"
+	"github.com/livekit/media-sdk/mixer"
 	"github.com/livekit/media-sdk/rtp"
 )
 
@@ -189,10 +190,10 @@ func TestDecodeRTPSequenceRestart(t *testing.T) {
 		r.send(i)
 	}
 	// A new SSRC, or a jump far back, starts over instead of being dropped as late.
-	require.NoError(t, r.dec.HandleRTP(&prtp.Header{SSRC: 2, SequenceNumber: 5}, r.pkt[10]))
-	require.NoError(t, r.dec.HandleRTP(&prtp.Header{SSRC: 2, SequenceNumber: 6}, r.pkt[11]))
-	require.NoError(t, r.dec.HandleRTP(&prtp.Header{SSRC: 2, SequenceNumber: 1000}, r.pkt[12]))
-	require.NoError(t, r.dec.HandleRTP(&prtp.Header{SSRC: 2, SequenceNumber: 1}, r.pkt[13]))
+	require.NoError(t, r.dec.HandleRTP(&prtp.Header{SSRC: 2, SequenceNumber: 5, Timestamp: uint32(5 * frameSamples)}, r.pkt[10]))
+	require.NoError(t, r.dec.HandleRTP(&prtp.Header{SSRC: 2, SequenceNumber: 6, Timestamp: uint32(6 * frameSamples)}, r.pkt[11]))
+	require.NoError(t, r.dec.HandleRTP(&prtp.Header{SSRC: 2, SequenceNumber: 1000, Timestamp: uint32(1000 * frameSamples)}, r.pkt[12]))
+	require.NoError(t, r.dec.HandleRTP(&prtp.Header{SSRC: 2, SequenceNumber: 1, Timestamp: uint32(frameSamples)}, r.pkt[13]))
 	require.Len(t, r.out, 14*frameSamples+int(MaxConcealment/rtp.DefFrameDur)*frameSamples)
 	require.Zero(t, r.dec.Stats().LatePackets)
 }
@@ -226,4 +227,55 @@ func TestDecodeRTPFEC(t *testing.T) {
 	t.Logf("lost frame correlation: fec=%.3f plc=%.3f", cf, cp)
 	require.Greater(t, cf, 0.9)
 	require.Greater(t, cf, cp)
+}
+
+func TestDecodeRTPGapIntoBufferingMixer(t *testing.T) {
+	var (
+		out   media.PCM16Sample
+		stats mixer.Stats
+	)
+	m, err := mixer.NewMixer(media.NewPCM16BufferWriter(&out, testRate), rtp.DefFrameDur, 1, mixer.WithStats(&stats))
+	require.NoError(t, err)
+	inp := m.NewInput()
+	m.Stop() // nothing is mixed: the input stays as it is before playback starts
+	r := &rtpTest{t: t, pkt: encodePackets(t, loudTone(), 1)}
+	r.dec, err = DecodeRTP(inp, 1, logger.GetLogger())
+	require.NoError(t, err)
+	inp.SetConcealer(r.dec)
+
+	// The input waits for 3 frames: it holds 10 and 11 when 15 arrives after a 3-packet burst.
+	r.send(10)
+	r.send(11)
+	r.send(15)
+	require.Zero(t, stats.InputSamplesDropped.Load(), "received audio evicted by the gap fill")
+}
+
+func TestDecodeRTPGapDuration(t *testing.T) {
+	const ts0 = math.MaxUint32 - 5*frameSamples // the RTP timestamp wraps within the stream
+	send := func(r *rtpTest, seq int, ts int, payload []byte) {
+		t.Helper()
+		h := &prtp.Header{SSRC: 1, SequenceNumber: uint16(seq), Timestamp: uint32(ts0 + ts)}
+		require.NoError(t, r.dec.HandleRTP(h, payload))
+	}
+	t.Run("longer lost packet", func(t *testing.T) {
+		r := newRTPTest(t, encodePackets(t, loudTone(), 1))
+		for i := range 10 {
+			send(r, i, i*frameSamples, r.pkt[i])
+		}
+		// Packet 10 carried 60 ms: the gap is 3 frames, not the 20 ms of the packet before it.
+		send(r, 11, 13*frameSamples, r.pkt[13])
+		require.Equal(t, 14*frameSamples, len(r.out))
+		require.Zero(t, silentFrames(r.out))
+	})
+	t.Run("padding only", func(t *testing.T) {
+		r := newRTPTest(t, encodePackets(t, loudTone(), 1))
+		for i := range 10 {
+			send(r, i, i*frameSamples, r.pkt[i])
+		}
+		// Packet 10 is padding with the timestamp of the last audio: nothing is missing.
+		send(r, 10, 9*frameSamples, nil)
+		send(r, 11, 10*frameSamples, r.pkt[10])
+		require.Equal(t, 11*frameSamples, len(r.out))
+		require.Zero(t, r.dec.Stats().PLCFrames+r.dec.Stats().FECFrames)
+	})
 }

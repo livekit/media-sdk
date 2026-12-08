@@ -66,6 +66,10 @@ type Concealer interface {
 	// It returns false when it has nothing to conceal from or the gap is already too long,
 	// in which case the input starts buffering again as it would without a concealer.
 	Conceal(samples int) bool
+	// SetBuffering tells whether the input is buffering before it (re)starts playing. Audio made up for a gap
+	// meanwhile only adds delay, and can push audio already received out of the buffer.
+	// It is called with the input locked, so it must not write to the input.
+	SetBuffering(buffering bool)
 }
 
 type Input struct {
@@ -375,7 +379,7 @@ func (i *Input) readSample(bufMin int, out msdk.PCM16Sample) (int, error) {
 			return 0, nil // keep buffering
 		}
 		// buffered enough data - start playing as usual
-		i.buffering = false
+		i.setBuffering(false)
 	}
 	if i.buf.Len() == 0 && i.concealer != nil {
 		// The concealer writes to this input, so it must run without the lock.
@@ -389,7 +393,7 @@ func (i *Input) readSample(bufMin int, out msdk.PCM16Sample) (int, error) {
 	}
 	n, err := i.buf.Read(out)
 	if n == 0 {
-		i.buffering = true // starving; pause the input and start buffering again
+		i.setBuffering(true) // starving; pause the input and start buffering again
 		i.m.stats.Restarts.Add(1)
 	}
 	return n, err
@@ -401,6 +405,14 @@ func (i *Input) SetConcealer(c Concealer) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	i.concealer = c
+	c.SetBuffering(i.buffering)
+}
+
+func (i *Input) setBuffering(buffering bool) {
+	i.buffering = buffering
+	if i.concealer != nil {
+		i.concealer.SetBuffering(buffering)
+	}
 }
 
 func (i *Input) String() string {

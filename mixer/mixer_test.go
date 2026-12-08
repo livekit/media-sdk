@@ -269,9 +269,14 @@ func TestInputBufferCapacity(t *testing.T) {
 }
 
 type testConcealer struct {
-	inp   *Input
-	left  int
-	calls int
+	inp       *Input
+	left      int
+	calls     int
+	buffering []bool
+}
+
+func (c *testConcealer) SetBuffering(buffering bool) {
+	c.buffering = append(c.buffering, buffering)
 }
 
 func (c *testConcealer) Conceal(samples int) bool {
@@ -338,5 +343,24 @@ func TestInputConcealer(t *testing.T) {
 
 		m.Expect(silence)
 		require.Zero(t, c.calls)
+	})
+
+	t.Run("told when the input buffers", func(t *testing.T) {
+		m := newTestMixer(t)
+		inp := m.NewInput()
+		defer inp.Close()
+		c := &testConcealer{inp: inp}
+		inp.SetConcealer(c)
+		require.Equal(t, []bool{true}, c.buffering)
+
+		WriteSampleN(inp, 1)
+		WriteSampleN(inp, 2)
+		WriteSampleN(inp, 3)
+		m.ExpectSampleN(1)
+		require.Equal(t, []bool{true, false}, c.buffering)
+		m.ExpectSampleN(2)
+		m.ExpectSampleN(3)
+		m.Expect(silence)
+		require.Equal(t, []bool{true, false, true}, c.buffering)
 	})
 }

@@ -19,6 +19,7 @@ package opus
 import (
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	prtp "github.com/pion/rtp"
@@ -33,6 +34,8 @@ const (
 	MaxConcealment = 120 * time.Millisecond
 	// Packets this far behind the expected one are late (their time has passed); further back is a sequence restart.
 	maxLatePackets = 100
+	// Opus RTP timestamps always count at 48 kHz, whatever the decoded rate (RFC 7587).
+	rtpClockRate = 48000
 )
 
 // DecodeRTP is Decode for an RTP stream. It follows sequence numbers, so it can conceal lost packets
@@ -40,6 +43,8 @@ const (
 //   - when a mixer input runs dry, it calls Conceal and gets Opus PLC for the missing frame;
 //   - when the packet after a gap arrives before the gap was played, the gap is filled right away:
 //     with the in-band FEC that packet carries for the frame just before it, and PLC for the rest.
+//     The RTP timestamps give the length of the gap. It is not filled while the mixer input is buffering:
+//     nothing plays yet, so it would only add delay and push out audio already received.
 //
 // A packet that arrives after its frame was concealed is dropped.
 func DecodeRTP(w media.PCM16Writer, channels int, logger logger.Logger) (*RTPDecoder, error) {
@@ -59,9 +64,14 @@ type RTPDecoder struct {
 	mu sync.Mutex
 	d  *decoder
 
+	// Set by the mixer, outside mu.
+	buffering atomic.Bool
+
 	started bool
 	ssrc    uint32
 	nextSeq uint16
+	// RTP timestamp where the audio of the last decoded packet ends.
+	nextTs uint32
 	// Samples per channel of the last decoded packet: the size of a lost one.
 	frameSize int
 	// Samples per channel made up since the last packet, and the cap.
@@ -106,19 +116,23 @@ func (d *RTPDecoder) HandleRTP(h *prtp.Header, payload []byte) error {
 		case diff < 0 && diff >= -maxLatePackets:
 			d.stats.LatePackets++
 			return nil
-		case diff > 0:
-			d.fillGap(diff*d.frameSize-d.concealed, payload)
+		case diff > 0 && !d.buffering.Load():
+			// Wrap-safe; padding-only packets take sequence numbers but no time.
+			missing := int(int32(h.Timestamp-d.nextTs)) * d.d.SampleRate() / rtpClockRate
+			d.fillGap(missing-d.concealed, payload)
 		}
 	}
 	d.started = true
 	d.ssrc = h.SSRC
 	d.nextSeq = h.SequenceNumber + 1
+	d.nextTs = h.Timestamp
 	d.concealed = 0
 	if err := d.d.WriteSample(payload); err != nil {
 		return err
 	}
 	if n, err := d.d.dec.LastPacketDuration(); err == nil && n > 0 {
 		d.frameSize = n
+		d.nextTs += uint32(n * rtpClockRate / d.d.SampleRate())
 	}
 	return nil
 }
@@ -139,6 +153,11 @@ func (d *RTPDecoder) Conceal(samples int) bool {
 	}
 	d.concealed += samples
 	return true
+}
+
+// SetBuffering implements mixer.Concealer.
+func (d *RTPDecoder) SetBuffering(buffering bool) {
+	d.buffering.Store(buffering)
 }
 
 // fillGap makes up the samples lost before next that the mixer has not concealed yet.
