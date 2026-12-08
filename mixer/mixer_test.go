@@ -267,3 +267,76 @@ func TestInputBufferCapacity(t *testing.T) {
 		require.Equal(t, packet[:frameSize], sample)
 	})
 }
+
+type testConcealer struct {
+	inp   *Input
+	left  int
+	calls int
+}
+
+func (c *testConcealer) Conceal(samples int) bool {
+	c.calls++
+	if c.left == 0 {
+		return false
+	}
+	c.left--
+	s := make(msdk.PCM16Sample, samples)
+	for i := range s {
+		s[i] = 7
+	}
+	_ = c.inp.WriteSample(s)
+	return true
+}
+
+func TestInputConcealer(t *testing.T) {
+	concealed := msdk.PCM16Sample{7, 7, 7, 7, 7}
+	silence := msdk.PCM16Sample{0, 0, 0, 0, 0}
+
+	t.Run("dry input plays concealment instead of buffering again", func(t *testing.T) {
+		m := newTestMixer(t)
+		inp := m.NewInput()
+		defer inp.Close()
+		c := &testConcealer{inp: inp, left: 2}
+		inp.SetConcealer(c)
+		inp.buffering = false
+
+		WriteSampleN(inp, 1)
+		m.ExpectSampleN(1)
+		m.Expect(concealed)
+		m.Expect(concealed)
+		// Data right after a concealed frame plays at once, without waiting to buffer.
+		WriteSampleN(inp, 2)
+		m.ExpectSampleN(2)
+		require.EqualValues(t, 2, m.stats.Concealed.Load())
+		require.Zero(t, m.stats.Restarts.Load())
+	})
+
+	t.Run("falls back to buffering when the concealer gives up", func(t *testing.T) {
+		m := newTestMixer(t)
+		inp := m.NewInput()
+		defer inp.Close()
+		c := &testConcealer{inp: inp, left: 1}
+		inp.SetConcealer(c)
+		inp.buffering = false
+
+		WriteSampleN(inp, 1)
+		m.ExpectSampleN(1)
+		m.Expect(concealed)
+		m.Expect(silence)
+		require.EqualValues(t, 1, m.stats.Restarts.Load())
+		// Buffering again, as without a concealer: not asked until data plays again.
+		m.Expect(silence)
+		require.Equal(t, 2, c.calls)
+	})
+
+	t.Run("not asked while buffering initially", func(t *testing.T) {
+		m := newTestMixer(t)
+		inp := m.NewInput()
+		defer inp.Close()
+		c := &testConcealer{inp: inp, left: 5}
+		inp.SetConcealer(c)
+
+		m.Expect(silence)
+		require.Zero(t, c.calls)
+	})
+}

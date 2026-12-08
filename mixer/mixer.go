@@ -36,6 +36,7 @@ type Stats struct {
 	Tracks       atomic.Int64
 	TracksTotal  atomic.Uint64
 	Restarts     atomic.Uint64
+	Concealed    atomic.Uint64
 	TimingResets atomic.Uint64
 
 	Mixes         atomic.Uint64
@@ -59,12 +60,21 @@ type Stats struct {
 	BlockedMixes atomic.Uint64
 }
 
+// Concealer makes up audio for an input that has run dry, for example an Opus decoder's packet loss concealment.
+type Concealer interface {
+	// Conceal writes the given number of samples of concealment audio to the input it feeds.
+	// It returns false when it has nothing to conceal from or the gap is already too long,
+	// in which case the input starts buffering again as it would without a concealer.
+	Conceal(samples int) bool
+}
+
 type Input struct {
 	m          *Mixer
 	sampleRate int
 	mu         sync.Mutex
 	buf        *ring.Buffer[int16]
 	buffering  bool
+	concealer  Concealer
 }
 
 type Mixer struct {
@@ -367,12 +377,30 @@ func (i *Input) readSample(bufMin int, out msdk.PCM16Sample) (int, error) {
 		// buffered enough data - start playing as usual
 		i.buffering = false
 	}
+	if i.buf.Len() == 0 && i.concealer != nil {
+		// The concealer writes to this input, so it must run without the lock.
+		c := i.concealer
+		i.mu.Unlock()
+		ok := c.Conceal(len(out))
+		i.mu.Lock()
+		if ok {
+			i.m.stats.Concealed.Add(1)
+		}
+	}
 	n, err := i.buf.Read(out)
 	if n == 0 {
 		i.buffering = true // starving; pause the input and start buffering again
 		i.m.stats.Restarts.Add(1)
 	}
 	return n, err
+}
+
+// SetConcealer makes the mixer ask c for one frame of audio when the input runs dry,
+// instead of pausing the input until it has buffered enough again.
+func (i *Input) SetConcealer(c Concealer) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.concealer = c
 }
 
 func (i *Input) String() string {
