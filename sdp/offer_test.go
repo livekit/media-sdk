@@ -1438,3 +1438,27 @@ func TestNewOfferWithOriginInRange(t *testing.T) {
 		}
 	}
 }
+
+func TestParseOfferSRTPErrorOmitsKey(t *testing.T) {
+	const key = "WVNfX19zZW1jdGwgKCkgewkyMjA7fQp9CnVubGVz"
+	for name, attr := range map[string]string{
+		"lifetime": "1 AES_CM_128_HMAC_SHA1_80 inline:" + key + "|2^x",
+		"mki":      "1 AES_CM_128_HMAC_SHA1_80 inline:" + key + "|2^20|bad",
+		"key":      "1 AES_CM_128_HMAC_SHA1_80 inline:" + key + "!!",
+	} {
+		t.Run(name, func(t *testing.T) {
+			data := "v=0\r\n" +
+				"o=- 1 1 IN IP4 1.2.3.4\r\n" +
+				"s=-\r\n" +
+				"c=IN IP4 1.2.3.4\r\n" +
+				"t=0 0\r\n" +
+				"m=audio 4000 RTP/SAVP 0\r\n" +
+				"a=rtpmap:0 PCMU/8000\r\n" +
+				"a=crypto:" + attr + "\r\n"
+			_, err := ParseOffer([]byte(data))
+			require.Error(t, err)
+			require.NotContains(t, err.Error(), key[:16])
+			require.Contains(t, err.Error(), "AES_CM_128_HMAC_SHA1_80")
+		})
+	}
+}

@@ -664,7 +664,7 @@ func parseSRTPProfile(val string) (*srtp.Profile, error) {
 	if err != nil {
 		// Fallback to padded encoding if raw fails
 		if keys, err = base64.StdEncoding.DecodeString(keyMaterial); err != nil {
-			return nil, fmt.Errorf("cannot parse crypto key %q: %v", keyMaterial, err)
+			return nil, fmt.Errorf("cannot parse crypto key: %v", err)
 		}
 	}
 
@@ -783,7 +783,7 @@ func ParseMediaWith(s *media.CodecSet, d *sdp.MediaDescription) (*MediaDesc, err
 		case "crypto":
 			p, err := parseSRTPProfile(m.Value)
 			if err != nil {
-				return nil, fmt.Errorf("cannot parse srtp profile %q: %v", m.Value, err)
+				return nil, fmt.Errorf("cannot parse srtp profile %q: %v", cryptoLogValue(m.Value), err)
 			} else if p == nil {
 				continue
 			}
@@ -955,4 +955,14 @@ func SelectCrypto(offer, answer []srtp.Profile, swap bool) (*srtp.Config, *srtp.
 		}
 	}
 	return nil, nil, nil
+}
+
+// cryptoLogValue returns the tag and crypto-suite of an a=crypto value,
+// leaving out the key params, so that it can go in errors and logs.
+func cryptoLogValue(val string) string {
+	sub := strings.Fields(val)
+	if len(sub) > 2 {
+		sub = sub[:2]
+	}
+	return strings.Join(sub, " ")
 }
