@@ -26,7 +26,11 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/livekit/protocol/logger"
+
+	"github.com/livekit/media-sdk/rtp"
 )
+
+const testTimeout = 5 * time.Second
 
 // newTestConfigs returns matching SRTP configs for the two ends of a connection.
 func newTestConfigs(t *testing.T) (a, b *Config) {
@@ -78,10 +82,13 @@ func TestAcceptStreamCloseRace(t *testing.T) {
 	require.NoError(t, err)
 
 	// Close the session right after pion accepts the stream, but before we start tracking it.
-	var accepted *srtp.ReadStreamSRTP
+	var (
+		accepted *srtp.ReadStreamSRTP
+		closeErr error
+	)
 	s.afterAccept = func(r *srtp.ReadStreamSRTP) {
 		accepted = r
-		require.NoError(t, s.Close())
+		closeErr = s.Close()
 	}
 
 	_, err = w.WriteRTP(&prtp.Header{
@@ -93,7 +100,24 @@ func TestAcceptStreamCloseRace(t *testing.T) {
 	}, make([]byte, 160))
 	require.NoError(t, err)
 
-	r, ssrc, acceptErr := s.AcceptStream()
+	// Bound every blocking step, so a stall fails the test instead of hanging the suite.
+	type acceptResult struct {
+		r    rtp.ReadStream
+		ssrc uint32
+		err  error
+	}
+	acceptDone := make(chan acceptResult, 1)
+	go func() {
+		r, ssrc, err := s.AcceptStream()
+		acceptDone <- acceptResult{r: r, ssrc: ssrc, err: err}
+	}()
+	var res acceptResult
+	select {
+	case res = <-acceptDone:
+	case <-time.After(testTimeout):
+		t.Fatal("AcceptStream did not return")
+	}
+	require.NoError(t, closeErr)
 	require.NotNil(t, accepted)
 
 	// The accepted stream must be closed: reads drain buffered packets and then fail.
@@ -110,11 +134,11 @@ func TestAcceptStreamCloseRace(t *testing.T) {
 	select {
 	case err := <-done:
 		require.ErrorIs(t, err, io.EOF)
-	case <-time.After(5 * time.Second):
+	case <-time.After(testTimeout):
 		t.Fatal("stream accepted during Close was not closed, its reader is blocked")
 	}
 
-	require.ErrorIs(t, acceptErr, io.EOF)
-	require.Nil(t, r)
-	require.Zero(t, ssrc)
+	require.ErrorIs(t, res.err, io.EOF)
+	require.Nil(t, res.r)
+	require.Zero(t, res.ssrc)
 }
