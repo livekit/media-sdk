@@ -267,3 +267,28 @@ func TestInputBufferCapacity(t *testing.T) {
 		require.Equal(t, packet[:frameSize], sample)
 	})
 }
+
+func TestStopUnblocksOutputChannel(t *testing.T) {
+	var sample msdk.PCM16Sample
+	// No start(): nothing drains outchan, as after Stop() ends writer().
+	m := newMixer(newTestWriter(&sample, 8000), 5, WithOutputChannel())
+	m.mixOnce() // fills the 1-deep channel
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m.mixOnce()
+	}()
+	select {
+	case <-done:
+		t.Fatal("mixOnce should block on a full output channel")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	m.Stop()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("mixOnce still blocked after Stop")
+	}
+}
