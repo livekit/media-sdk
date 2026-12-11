@@ -29,6 +29,15 @@ import (
 
 const (
 	MTUSize = 1500
+
+	// MaxReadStreams is the maximum number of per-SSRC read streams a Session keeps open at once.
+	//
+	// When a packet with a new SSRC arrives and the limit is reached, the least recently active stream is evicted:
+	// its ReadRTP returns io.EOF, and a later packet with that SSRC is accepted as a new stream.
+	//
+	// Peers switch SSRC legitimately (re-INVITE, transfer, failover), but some send a new SSRC on almost every packet.
+	// Without a limit every SSRC keeps its stream, and the caller's reader goroutine, until the whole session closes.
+	MaxReadStreams = 8
 )
 
 type Session interface {
@@ -64,9 +73,10 @@ type session struct {
 	closed core.Fuse
 	w      *writeStream
 
-	rmu    sync.Mutex
-	rbuf   []byte
-	bySSRC map[uint32]*readStream
+	rmu     sync.Mutex
+	rbuf    []byte
+	bySSRC  map[uint32]*readStream
+	packets uint64 // packets demuxed so far; orders streams by their last activity
 }
 
 func (s *session) OpenWriteStream() (WriteStream, error) {
@@ -95,22 +105,44 @@ func (s *session) AcceptStream() (ReadStream, uint32, error) {
 			continue // ignore
 		}
 
+		s.packets++
 		r := s.bySSRC[p.SSRC]
 		isNew := r == nil
 		if isNew {
+			if len(s.bySSRC) >= MaxReadStreams {
+				s.evictIdleStream()
+			}
 			r = &readStream{
-				ssrc:   p.SSRC,
-				closed: closed,
-				copied: make(chan int),
-				recv:   make(chan *rtp.Packet, 10),
+				ssrc:    p.SSRC,
+				closed:  closed,
+				evicted: make(chan struct{}),
+				copied:  make(chan int),
+				recv:    make(chan *rtp.Packet, 10),
 			}
 			s.bySSRC[p.SSRC] = r
 		}
+		r.lastPacket = s.packets
 		r.write(&p)
 		if isNew {
 			return r, r.ssrc, nil
 		}
 	}
+}
+
+// evictIdleStream closes the least recently active stream to make room for a new one.
+// Must be called with s.rmu held.
+func (s *session) evictIdleStream() {
+	var oldest *readStream
+	for _, r := range s.bySSRC {
+		if oldest == nil || r.lastPacket < oldest.lastPacket {
+			oldest = r
+		}
+	}
+	if oldest == nil {
+		return
+	}
+	delete(s.bySSRC, oldest.ssrc)
+	close(oldest.evicted)
 }
 
 func (s *session) Close() error {
@@ -151,9 +183,11 @@ func (w *writeStream) WriteRTP(h *rtp.Header, payload []byte) (int, error) {
 }
 
 type readStream struct {
-	ssrc uint32
+	ssrc       uint32
+	lastPacket uint64 // value of session.packets when this stream last got a packet; guarded by session.rmu
 
-	closed  <-chan struct{}
+	closed  <-chan struct{} // the whole session is closed
+	evicted chan struct{}   // only this stream is closed, see MaxReadStreams
 	recv    chan *rtp.Packet
 	copied  chan int
 	mu      sync.Mutex
@@ -173,6 +207,7 @@ func (r *readStream) write(p *rtp.Packet) {
 
 		select {
 		case <-r.closed:
+		case <-r.evicted:
 		case r.copied <- n:
 		}
 		return
@@ -229,6 +264,8 @@ func (r *readStream) ReadRTP(h *rtp.Header, payload []byte) (int, error) {
 		n := copy(payload, p.Payload)
 		return n, nil
 	case <-r.closed:
+		return 0, io.EOF
+	case <-r.evicted:
 		return 0, io.EOF
 	case n := <-copyNotify:
 		// Directly copied to destination buffers
