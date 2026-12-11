@@ -96,6 +96,18 @@ func init() {
 				return media.CodecInfo{}, nil, false
 			}
 		}
+		// RFC 4867 8.3.1: the answer must return offered transport
+		// parameters unmodified. crc and robust-sorting encode their
+		// disabled default as an explicit 0, so echo an offered 0.
+		// interleaving is different: absence, not a zero value, disables it,
+		// and any present value selects an interleaving group size we do
+		// not implement — so an offered interleaving=0 is treated as "no
+		// interleaving" and stays out of the answer.
+		for _, key := range []string{paramCRC, paramRobustSorting} {
+			if v, ok := c.Params.Get(key); ok && v != "" {
+				accepted.Add(key, v)
+			}
+		}
 
 		// Pick the best mode the peer can support.
 		// TODO: we should probably change the priority of the codec based on this as well

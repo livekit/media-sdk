@@ -167,17 +167,21 @@ func TestAMRWBRejectUnimplementedParams(t *testing.T) {
 		name    string
 		fmtp    string
 		accepts bool
+		answer  string
 	}{
 		// Not implemented: offers enabling these must be rejected entirely
 		// instead of answered with a mismatched configuration.
-		{"crc", "octet-align=0;crc=1", false},
-		{"robust-sorting", "octet-align=0;robust-sorting=1", false},
-		{"interleaving", "octet-align=0;interleaving=3", false},
-		// Disabled values are the defaults and must be accepted.
-		{"crc-off", "octet-align=0;crc=0", true},
-		{"robust-sorting-off", "octet-align=0;robust-sorting=0", true},
-		{"interleaving-off", "octet-align=0;interleaving=0", true},
-		{"none", "", true},
+		{"crc", "octet-align=0;crc=1", false, ""},
+		{"robust-sorting", "octet-align=0;robust-sorting=1", false, ""},
+		{"interleaving", "octet-align=0;interleaving=3", false, ""},
+		// Disabled values are the defaults and must be accepted. RFC 4867
+		// 8.3.1 requires an offered crc/robust-sorting to be echoed
+		// unmodified, including the explicit disabled 0. interleaving is
+		// disabled by absence, not by 0, so it stays out of the answer.
+		{"crc-off", "octet-align=0;crc=0", true, "a=fmtp:102 octet-align=0;crc=0;mode-set=8\r\n"},
+		{"robust-sorting-off", "octet-align=0;robust-sorting=0", true, "a=fmtp:102 octet-align=0;robust-sorting=0;mode-set=8\r\n"},
+		{"interleaving-off", "octet-align=0;interleaving=0", true, "a=fmtp:102 octet-align=0;mode-set=8\r\n"},
+		{"none", "", true, "a=fmtp:102 octet-align=0;mode-set=8\r\n"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			codecs := media.NewCodecSet()
@@ -201,6 +205,7 @@ func TestAMRWBRejectUnimplementedParams(t *testing.T) {
 			answerData, err := answer.SDP.Marshal()
 			require.NoError(t, err)
 			require.Contains(t, string(answerData), "a=rtpmap:102 AMR-WB/16000\r\n")
+			require.Contains(t, string(answerData), c.answer)
 		})
 	}
 }
