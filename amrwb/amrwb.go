@@ -68,7 +68,6 @@ func init() {
 			paramMaxRed               = "max-red"
 			paramModeChangeCapability = "mode-change-capability"
 			paramModeChangePeriod     = "mode-change-period"
-			paramModeChangeNeighbor   = "mode-change-neighbor"
 		)
 		var (
 			format   = RTPBandwidthEfficient
@@ -76,8 +75,28 @@ func init() {
 			accepted media.CodecParams
 		)
 
+		// Parameter names in a=fmtp are case-insensitive (RFC 4867 8.3.3)
+		// and the SDP parser preserves the offered spelling, so every
+		// lookup below must match case-insensitively.
+		getFold := func(key string) (string, bool) {
+			for _, p := range c.Params {
+				if strings.EqualFold(p.Key, key) {
+					return p.Val, true
+				}
+			}
+			return "", false
+		}
+		anyFold := func(key string, match func(v string) bool) bool {
+			for _, p := range c.Params {
+				if strings.EqualFold(p.Key, key) && match(p.Val) {
+					return true
+				}
+			}
+			return false
+		}
+
 		// Select between bandwidth-efficient format (bit packing) and octet-aligned modes (align with pad bits).
-		switch v, _ := c.Params.Get(paramOctetAlign); v {
+		switch v, _ := getFold(paramOctetAlign); v {
 		case "", "0":
 			accepted.Add(paramOctetAlign, "0")
 		case "1":
@@ -88,23 +107,28 @@ func init() {
 		}
 
 		// CRC, robust sorting and interleaving change the payload format or
-		// frame order, and none of them is implemented. RFC 4867 8.3.1 does
-		// not allow answering them with anything but the offered value, so
-		// offers enabling them must be rejected instead.
-		for _, key := range []string{paramCRC, paramRobustSorting, paramInterleaving} {
-			if v, ok := c.Params.Get(key); ok && v != "0" && v != "" {
+		// frame order, and none of them is implemented. RFC 4867 8.3.1
+		// requires the answer to return these transport parameters
+		// unmodified or remove the payload type, so offers enabling them
+		// must be rejected instead of answered with a different
+		// configuration. An explicit 0 on crc or robust-sorting restates
+		// the disabled default and is accepted (and echoed below).
+		// Interleaving is different: its presence, not its value, selects
+		// the interleaved transport and its value is a group size with no
+		// "off" spelling (RFC 4867 8.2), so any offered interleaving —
+		// including 0 — must be rejected.
+		for _, key := range []string{paramCRC, paramRobustSorting} {
+			if anyFold(key, func(v string) bool { return v != "" && v != "0" }) {
 				return media.CodecInfo{}, nil, false
 			}
 		}
+		if _, ok := getFold(paramInterleaving); ok {
+			return media.CodecInfo{}, nil, false
+		}
 		// RFC 4867 8.3.1: the answer must return offered transport
-		// parameters unmodified. crc and robust-sorting encode their
-		// disabled default as an explicit 0, so echo an offered 0.
-		// interleaving is different: absence, not a zero value, disables it,
-		// and any present value selects an interleaving group size we do
-		// not implement — so an offered interleaving=0 is treated as "no
-		// interleaving" and stays out of the answer.
+		// parameters unmodified, including an explicit disabled 0.
 		for _, key := range []string{paramCRC, paramRobustSorting} {
-			if v, ok := c.Params.Get(key); ok && v != "" {
+			if v, ok := getFold(key); ok && v != "" {
 				accepted.Add(key, v)
 			}
 		}
@@ -113,7 +137,7 @@ func init() {
 		// TODO: we should probably change the priority of the codec based on this as well
 		maxMode := -1
 		var offeredModeSet string
-		if v, ok := c.Params.Get(paramModeSet); ok {
+		if v, ok := getFold(paramModeSet); ok {
 			offeredModeSet = v
 			for s := range strings.SplitSeq(v, ",") {
 				if s == "" {
@@ -135,18 +159,31 @@ func init() {
 			accepted.Add(paramModeSet, strconv.Itoa(int(mode)))
 		}
 
-		// Echo the declarative offer/answer parameters (RFC 4867 8.3.1). The
-		// encoder transmits with a single fixed mode, so it trivially complies
-		// with any mode-change restriction the offerer asked for.
-		for _, key := range []string{
-			paramMaxRed,
-			paramModeChangeCapability,
-			paramModeChangePeriod,
-			paramModeChangeNeighbor,
-		} {
-			if v, ok := c.Params.Get(key); ok {
-				accepted.Add(key, v)
+		// max-red declares the redundancy its sender will use, and the
+		// answer is RECOMMENDED to keep the offered limitation (RFC 4867
+		// 8.3.1). The encoder never sends redundancy, so any offered limit
+		// holds; a malformed value is dropped instead of echoed.
+		if v, ok := getFold(paramMaxRed); ok {
+			if n, err := strconv.Atoi(v); err == nil && n >= 0 && n <= 65535 {
+				accepted.Add(paramMaxRed, v)
 			}
+		}
+
+		// The mode-change parameters are declarative: each describes the
+		// entity that includes them (RFC 4867 8.3.1), so the answer cannot
+		// echo the offerer's values. mode-change-period and
+		// mode-change-neighbor in an answer would demand receive
+		// restrictions this implementation does not have, so they stay
+		// out. mode-change-capability in an answer describes this encoder:
+		// it transmits with a single fixed mode, never performs a mode
+		// change and therefore always meets a mode-change-period of 2 —
+		// capability 2. Omitting the parameter would default to capability
+		// 1 (RFC 4867 8.2) and deny that, so whenever the offer brings up
+		// mode-change negotiation, answer with the local capability.
+		_, hasPeriod := getFold(paramModeChangePeriod)
+		_, hasCapability := getFold(paramModeChangeCapability)
+		if hasPeriod || hasCapability {
+			accepted.Add(paramModeChangeCapability, "2")
 		}
 
 		info := media.CodecInfo{CodecTypeInfo: info, CodecConfig: c}

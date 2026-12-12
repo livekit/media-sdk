@@ -64,7 +64,8 @@ func TestAMRWBAnswerFmtpWhitespace(t *testing.T) {
 			answerData, err := answer.SDP.Marshal()
 			require.NoError(t, err)
 			// RFC 4867 8.3.1: the answer returns the offered mode-set
-			// unmodified, and echoes max-red and mode-change-capability.
+			// unmodified, echoes max-red, and states the local
+			// mode-change-capability.
 			require.Contains(t, string(answerData), "a=fmtp:102 "+c.exp+"\r\n")
 
 			_, create, ok := config.Audio.Codec.Supports(config.Audio.Info.CodecConfig)
@@ -116,11 +117,14 @@ func TestAMRWBAnswerOctetAligned(t *testing.T) {
 	require.Equal(t, 2, frameType, "encoded frame type must be within the offered mode-set, got packet %x", packet)
 }
 
-func TestAMRWBAnswerEchoesOfferedParams(t *testing.T) {
-	// RFC 4867 8.3.1: max-red is RECOMMENDED to use the same limitation as
-	// the offer, and mode-change-capability/period/neighbor are declarative
-	// parameters the answerer echoes when it can comply. The encoder uses a
-	// single fixed mode, so any mode-change restriction is trivially met.
+func TestAMRWBAnswerDeclarativeParams(t *testing.T) {
+	// RFC 4867 8.3.1: max-red is RECOMMENDED to keep the offered
+	// limitation, while the mode-change parameters describe the entity
+	// that includes them. The answer therefore omits mode-change-period
+	// and mode-change-neighbor (this implementation demands no receive
+	// restrictions) and states its own mode-change-capability: the
+	// encoder uses a single fixed mode, never performs a mode change and
+	// so always meets a mode-change-period of 2 (capability 2).
 	codecs := media.NewCodecSet()
 	codecs.SetEnabled(amrwb.SDPNameOnly, true)
 	data := strings.Join([]string{
@@ -135,7 +139,9 @@ func TestAMRWBAnswerEchoesOfferedParams(t *testing.T) {
 	require.NoError(t, err)
 	answerData, err := answer.SDP.Marshal()
 	require.NoError(t, err)
-	require.Contains(t, string(answerData), "a=fmtp:102 octet-align=0;mode-set=0,1,2;max-red=0;mode-change-capability=2;mode-change-period=2;mode-change-neighbor\r\n")
+	require.Contains(t, string(answerData), "a=fmtp:102 octet-align=0;mode-set=0,1,2;max-red=0;mode-change-capability=2\r\n")
+	require.NotContains(t, string(answerData), "mode-change-period")
+	require.NotContains(t, string(answerData), "mode-change-neighbor")
 }
 
 func TestAMRWBAnswerOmitsUnofferedParams(t *testing.T) {
@@ -170,17 +176,44 @@ func TestAMRWBRejectUnimplementedParams(t *testing.T) {
 		answer  string
 	}{
 		// Not implemented: offers enabling these must be rejected entirely
-		// instead of answered with a mismatched configuration.
+		// instead of answered with a mismatched configuration. fmtp
+		// parameter names are case-insensitive (RFC 4867 8.3.3), so the
+		// checks must catch every spelling.
 		{"crc", "octet-align=0;crc=1", false, ""},
+		{"crc-upper-case", "octet-align=1;CRC=1", false, ""},
 		{"robust-sorting", "octet-align=0;robust-sorting=1", false, ""},
+		{"robust-sorting-mixed-case", "octet-align=1;Robust-Sorting=1", false, ""},
+		// Interleaving is selected by presence, not by value (RFC 4867
+		// 8.2): the value is a group size and there is no "off" spelling,
+		// so any offered interleaving must be rejected, with or without
+		// octet alignment.
 		{"interleaving", "octet-align=0;interleaving=3", false, ""},
-		// Disabled values are the defaults and must be accepted. RFC 4867
-		// 8.3.1 requires an offered crc/robust-sorting to be echoed
-		// unmodified, including the explicit disabled 0. interleaving is
-		// disabled by absence, not by 0, so it stays out of the answer.
+		{"interleaving-octet-aligned", "octet-align=1;interleaving=3", false, ""},
+		{"interleaving-zero", "octet-align=0;interleaving=0", false, ""},
+		{"interleaving-zero-octet-aligned", "octet-align=1;interleaving=0", false, ""},
+		{"interleaving-valueless", "octet-align=1;interleaving", false, ""},
+		{"interleaving-mixed-case", "octet-align=1;INTERLEAVING=0", false, ""},
+		// Disabled crc/robust-sorting values restate the defaults and must
+		// be accepted, and RFC 4867 8.3.1 requires the answer to return
+		// offered transport parameters unmodified, including an explicit
+		// 0. Mixed-case names are answered with the canonical spelling.
 		{"crc-off", "octet-align=0;crc=0", true, "a=fmtp:102 octet-align=0;crc=0;mode-set=8\r\n"},
 		{"robust-sorting-off", "octet-align=0;robust-sorting=0", true, "a=fmtp:102 octet-align=0;robust-sorting=0;mode-set=8\r\n"},
-		{"interleaving-off", "octet-align=0;interleaving=0", true, "a=fmtp:102 octet-align=0;mode-set=8\r\n"},
+		{"mixed-case-off", "OCTET-ALIGN=1;CRC=0;Robust-Sorting=0", true, "a=fmtp:102 octet-align=1;crc=0;robust-sorting=0;mode-set=8\r\n"},
+		// The mode-change parameters are declarative and describe the
+		// entity that includes them (RFC 4867 8.3.1): the answer states
+		// this encoder's own capability (2 — a fixed mode never changes)
+		// instead of echoing the offerer's, whenever the offer brings up
+		// mode-change negotiation, including the period-without-capability
+		// combination the RFC explicitly allows.
+		{"capability-off", "octet-align=0;mode-change-capability=1", true, "a=fmtp:102 octet-align=0;mode-set=8;mode-change-capability=2\r\n"},
+		{"period-without-capability", "octet-align=0;mode-change-period=2", true, "a=fmtp:102 octet-align=0;mode-set=8;mode-change-capability=2\r\n"},
+		{"mixed-case-declarative", "octet-align=0;MODE-SET=0,1,2;Max-Red=0;MODE-CHANGE-CAPABILITY=1", true, "a=fmtp:102 octet-align=0;mode-set=0,1,2;max-red=0;mode-change-capability=2\r\n"},
+		{"neighbor", "octet-align=0;mode-change-neighbor=1", true, "a=fmtp:102 octet-align=0;mode-set=8\r\n"},
+		{"neighbor-valueless", "octet-align=0;mode-change-neighbor", true, "a=fmtp:102 octet-align=0;mode-set=8\r\n"},
+		// max-red is an advisory stream property: a malformed value is
+		// dropped from the answer instead of echoed.
+		{"max-red-malformed", "octet-align=0;max-red=abc", true, "a=fmtp:102 octet-align=0;mode-set=8\r\n"},
 		{"none", "", true, "a=fmtp:102 octet-align=0;mode-set=8\r\n"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
