@@ -17,6 +17,7 @@ package srtp
 import (
 	"crypto/rand"
 	"fmt"
+	"io"
 	"net"
 	"sync"
 
@@ -132,7 +133,11 @@ type session struct {
 	s   *srtp.SessionSRTP
 
 	mu      sync.Mutex
+	closed  bool
 	streams []*srtp.ReadStreamSRTP
+
+	// afterAccept is a test hook, called after pion accepts a stream, but before it's tracked.
+	afterAccept func(r *srtp.ReadStreamSRTP)
 }
 
 func (s *session) OpenWriteStream() (rtp.WriteStream, error) {
@@ -148,7 +153,16 @@ func (s *session) AcceptStream() (rtp.ReadStream, uint32, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	s.mu.Lock() // TODO: move before accepting stream
+	if s.afterAccept != nil {
+		s.afterAccept(r)
+	}
+	s.mu.Lock()
+	if s.closed {
+		// Close already drained the stream list, so it won't close this stream.
+		s.mu.Unlock()
+		_ = r.Close()
+		return nil, 0, io.EOF
+	}
 	// pion/srtp does not close individual streams, keep track of them
 	s.streams = append(s.streams, r)
 	s.mu.Unlock()
@@ -159,6 +173,7 @@ func (s *session) Close() error {
 	err := s.s.Close() // Stop packets first
 
 	s.mu.Lock()
+	s.closed = true
 	streams := s.streams
 	s.streams = nil
 	s.mu.Unlock()
