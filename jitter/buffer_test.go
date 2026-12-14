@@ -495,6 +495,36 @@ func TestPaddingAfterDroppedSample(t *testing.T) {
 	})
 }
 
+// A copy of the last media packet is a duplicate, not a drop, when padding
+// has been released after it.
+func TestDuplicateAfterPadding(t *testing.T) {
+	out := make(chan []ExtPacket, 10)
+	losses := 0
+	b := NewBuffer(&testDepacketizer{}, testBufferLatency, chanFunc(t, out),
+		WithPacketLossHandler(func(_, _ uint64) { losses++ }))
+	s := newTestStream()
+
+	b.Push(s.gen(true, false))
+	tail := s.gen(false, true)
+	b.Push(tail)
+	checkSample(t, out, 2)
+
+	b.Push(s.padding())
+	b.Push(tail)
+	checkSample(t, out, 0)
+
+	b.Push(s.gen(true, true))
+	checkSample(t, out, 1)
+
+	require.Zero(t, losses)
+	checkStats(t, b, &BufferStats{
+		PacketsPushed:    5,
+		PacketsPopped:    4,
+		SamplesPopped:    2,
+		PacketsDuplicate: 1,
+	})
+}
+
 // An out-of-order packet put back in sequence must be counted, and reported.
 func TestPacketsReordered(t *testing.T) {
 	out := make(chan []ExtPacket, 10)
