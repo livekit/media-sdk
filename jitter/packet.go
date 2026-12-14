@@ -67,6 +67,11 @@ func (p *packet) isComplete() bool {
 	return false
 }
 
+// isPadding checks if the packet carries padding and no payload
+func (p *packet) isPadding() bool {
+	return p.extPacket.Padding && len(p.extPacket.Payload) == 0
+}
+
 func (b *Buffer) free(pkt *packet) {
 	b.size--
 

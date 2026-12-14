@@ -17,6 +17,7 @@ package jitter
 import (
 	"math"
 	"math/rand"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -383,6 +384,112 @@ func TestFlushReportsLoss(t *testing.T) {
 		PacketsPushed:  4,
 		PacketsLost:    1,
 		PacketsDropped: 0,
+		PacketsPopped:  4,
+		SamplesPopped:  2,
+	})
+}
+
+// Padding-only packets between samples hold nothing back and are not a loss.
+func TestPaddingBetweenSamples(t *testing.T) {
+	out := make(chan []ExtPacket, 10)
+	losses := 0
+	b := NewBuffer(&testDepacketizer{}, testBufferLatency, chanFunc(t, out),
+		WithPacketLossHandler(func(_, _ uint64) { losses++ }))
+	s := newTestStream()
+
+	b.Push(s.gen(true, false))
+	b.Push(s.gen(false, true))
+	checkSample(t, out, 2)
+
+	b.Push(s.padding())
+	checkSample(t, out, 0)
+	require.Zero(t, b.Size())
+
+	b.Push(s.gen(true, false))
+	b.Push(s.gen(false, true))
+	checkSample(t, out, 2)
+
+	for range 3 {
+		b.Push(s.padding())
+	}
+	b.Push(s.gen(true, true))
+	checkSample(t, out, 1)
+
+	require.Zero(t, losses)
+	require.Zero(t, b.Size())
+	require.Equal(t, uint64(4), b.Stats().PaddingPushed)
+	checkStats(t, b, &BufferStats{
+		PacketsPushed: 9,
+		PacketsPopped: 9,
+		SamplesPopped: 3,
+	})
+}
+
+// Padding that arrives ahead of the previous sample's tail is released right
+// after that sample.
+func TestPaddingBeforeSampleTail(t *testing.T) {
+	out := make(chan []ExtPacket, 10)
+	losses := 0
+	b := NewBuffer(&testDepacketizer{}, testBufferLatency, chanFunc(t, out),
+		WithPacketLossHandler(func(_, _ uint64) { losses++ }))
+	s := newTestStream()
+
+	b.Push(s.gen(true, true))
+	checkSample(t, out, 1)
+
+	head := s.gen(true, false)
+	tail := s.gen(false, true)
+	padding := s.padding()
+
+	b.Push(head)
+	b.Push(padding)
+	checkSample(t, out, 0)
+
+	b.Push(tail)
+	checkSample(t, out, 2)
+	require.Zero(t, b.Size())
+
+	b.Push(s.gen(true, true))
+	checkSample(t, out, 1)
+
+	require.Zero(t, losses)
+	checkStats(t, b, &BufferStats{
+		PacketsPushed:    5,
+		PacketsPopped:    5,
+		SamplesPopped:    3,
+		PacketsReordered: 1,
+	})
+}
+
+// Padding behind a dropped incomplete sample is released with it and is not
+// counted as a second drop.
+func TestPaddingAfterDroppedSample(t *testing.T) {
+	out := make(chan []ExtPacket, 10)
+	var losses atomic.Int32
+	b := NewBuffer(&testDepacketizer{}, testBufferLatency, chanFunc(t, out),
+		WithPacketLossHandler(func(_, _ uint64) { losses.Add(1) }))
+	s := newTestStream()
+
+	b.Push(s.gen(true, true))
+	checkSample(t, out, 1)
+
+	// missing head
+	_ = s.gen(true, false)
+	b.Push(s.gen(false, true))
+	b.Push(s.padding())
+	b.Push(s.gen(true, false))
+	b.Push(s.gen(false, true))
+	checkSample(t, out, 0)
+
+	// latency
+	time.Sleep(time.Second)
+	checkSample(t, out, 2)
+
+	require.Equal(t, int32(1), losses.Load())
+	checkStats(t, b, &BufferStats{
+		PacketsPushed:  5,
+		PacketsLost:    1,
+		PacketsDropped: 1,
 		PacketsPopped:  4,
 		SamplesPopped:  2,
 	})
@@ -821,6 +928,18 @@ func (s *stream) gen(head, tail bool) *rtp.Packet {
 	}
 	if head {
 		copy(p.Payload, headerBytes)
+	}
+	s.seq++
+	return p
+}
+
+func (s *stream) padding() *rtp.Packet {
+	p := &rtp.Packet{
+		Header: rtp.Header{
+			Padding:        true,
+			SequenceNumber: s.seq,
+			SSRC:           s.ssrc,
+		},
 	}
 	s.seq++
 	return p

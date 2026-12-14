@@ -452,6 +452,7 @@ func (b *Buffer) popReady() {
 		if sample := b.popSample(); len(sample) > 0 {
 			b.onPacket(sample)
 		}
+		b.releasePadding()
 	}
 
 	if loss && b.onPacketLoss != nil {
@@ -477,6 +478,7 @@ func (b *Buffer) dropIncompleteExpired(expiry time.Time) {
 func (b *Buffer) dropIncomplete(expiry time.Time, force bool) bool {
 	dropped := false
 
+	b.releasePadding()
 	for b.head != nil && !b.head.isComplete() && (force || b.head.extPacket.ReceivedAt.Before(expiry)) {
 		if b.initialized && !b.head.discont {
 			b.stats.PacketsLost += missingBetween(b.head.extPacket.SequenceNumber, b.prevSN)
@@ -486,9 +488,20 @@ func (b *Buffer) dropIncomplete(expiry time.Time, force bool) bool {
 
 		dropped = true
 		b.stats.PacketsDropped++
+		b.releasePadding()
 	}
 
 	return dropped
+}
+
+// releasePadding removes padding-only packets at the head that directly follow
+// the last released packet. They belong to no sample, so it is not a drop.
+func (b *Buffer) releasePadding() {
+	for b.initialized && b.head != nil && b.head.isPadding() &&
+		b.head.extPacket.SequenceNumber == b.prevSN+1 {
+		b.free(b.popHead())
+		b.stats.PacketsPopped++
+	}
 }
 
 // Flush drops all incomplete samples and emits any complete samples immediately.
