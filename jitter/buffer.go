@@ -64,7 +64,7 @@ type Option func(*Buffer)
 
 type BufferStats struct {
 	PacketsPushed    uint64 // total packets pushed
-	PaddingPushed    uint64 // padding packets pushed
+	PaddingPushed    uint64 // padding-only packets pushed
 	PacketsLost      uint64 // packets lost
 	PacketsDropped   uint64 // packets dropped (incomplete)
 	PacketsPopped    uint64 // packets sent to handler
@@ -285,7 +285,7 @@ func (b *Buffer) reordered() {
 // video that handler requests a keyframe, and a NACK retransmission must not.
 // Caller must hold b.mu.
 func (b *Buffer) duplicate(pkt *rtp.Packet) {
-	if pkt.Padding {
+	if isPaddingOnly(pkt) {
 		return
 	}
 	b.stats.PacketsDuplicate++
@@ -295,7 +295,8 @@ func (b *Buffer) duplicate(pkt *rtp.Packet) {
 // push adds a packet to the buffer
 func (b *Buffer) push(pkt *rtp.Packet, receivedAt time.Time) {
 	b.stats.PacketsPushed++
-	if pkt.Padding {
+	padding := isPaddingOnly(pkt)
+	if padding {
 		b.stats.PaddingPushed++
 		if !b.initialized {
 			return
@@ -313,7 +314,7 @@ func (b *Buffer) push(pkt *rtp.Packet, receivedAt time.Time) {
 
 	if b.detectRestarts && !b.acceptLine(pkt.SequenceNumber, receivedAt) {
 		// stray from a sequence line that is not playing
-		if !pkt.Padding {
+		if !padding {
 			b.stats.PacketsStray++
 			b.stats.PacketsDropped++
 			if b.onPacketLoss != nil {
@@ -338,7 +339,7 @@ func (b *Buffer) push(pkt *rtp.Packet, receivedAt time.Time) {
 			return
 		}
 		// packet expired
-		if !pkt.Padding {
+		if !padding {
 			b.stats.PacketsDropped++
 			if b.onPacketLoss != nil {
 				b.onPacketLoss(b.stats.PacketsLost, b.stats.PacketsDropped)
@@ -504,7 +505,7 @@ func (b *Buffer) dropIncomplete(expiry time.Time, force bool) bool {
 // releasePadding removes padding-only packets at the head that directly follow
 // the last released packet. They belong to no sample, so it is not a drop.
 func (b *Buffer) releasePadding() {
-	for b.initialized && b.head != nil && b.head.isPadding() &&
+	for b.initialized && b.head != nil && isPaddingOnly(b.head.extPacket.Packet) &&
 		b.head.extPacket.SequenceNumber == b.prevSN+1 {
 		b.free(b.popHead())
 		b.stats.PacketsPopped++
@@ -555,7 +556,7 @@ func (b *Buffer) popSample() []ExtPacket {
 		c := b.popHead()
 		end = c.end
 
-		if !c.extPacket.Padding {
+		if !isPaddingOnly(c.extPacket.Packet) {
 			sample = append(sample, c.extPacket)
 		}
 
@@ -572,7 +573,7 @@ func (b *Buffer) popSample() []ExtPacket {
 func (b *Buffer) popHead() *packet {
 	c := b.head
 	b.prevSN = c.extPacket.SequenceNumber
-	if !c.isPadding() {
+	if !isPaddingOnly(c.extPacket.Packet) {
 		b.prevMediaSN = b.prevSN
 	}
 	b.head = c.next

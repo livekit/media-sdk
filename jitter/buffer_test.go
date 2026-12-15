@@ -525,6 +525,40 @@ func TestDuplicateAfterPadding(t *testing.T) {
 	})
 }
 
+// A packet with the padding bit set and a payload is media: it is delivered in
+// its sample, and counted like any other packet when it is a duplicate or late.
+func TestPaddedMedia(t *testing.T) {
+	out := make(chan []ExtPacket, 10)
+	losses := 0
+	b := NewBuffer(&testDepacketizer{}, testBufferLatency, chanFunc(t, out),
+		WithPacketLossHandler(func(_, _ uint64) { losses++ }))
+	s := newTestStream()
+
+	head := s.padded(true, false)
+	b.Push(head)
+	b.Push(s.padded(false, false))
+	tail := s.padded(false, true)
+	b.Push(tail)
+	checkSample(t, out, 3)
+
+	b.Push(tail) // copy of the last released packet
+	checkSample(t, out, 0)
+	require.Zero(t, losses, "a duplicate is not a loss")
+
+	b.Push(head) // older than the last released packet
+	checkSample(t, out, 0)
+	require.Equal(t, 1, losses)
+
+	require.Zero(t, b.Stats().PaddingPushed)
+	checkStats(t, b, &BufferStats{
+		PacketsPushed:    5,
+		PacketsDropped:   1,
+		PacketsPopped:    3,
+		SamplesPopped:    1,
+		PacketsDuplicate: 1,
+	})
+}
+
 // An out-of-order packet put back in sequence must be counted, and reported.
 func TestPacketsReordered(t *testing.T) {
 	out := make(chan []ExtPacket, 10)
@@ -972,6 +1006,14 @@ func (s *stream) padding() *rtp.Packet {
 		},
 	}
 	s.seq++
+	return p
+}
+
+// padded returns a media packet that carries padding after its payload
+func (s *stream) padded(head, tail bool) *rtp.Packet {
+	p := s.gen(head, tail)
+	p.Padding = true
+	p.Header.PaddingSize = 4
 	return p
 }
 
