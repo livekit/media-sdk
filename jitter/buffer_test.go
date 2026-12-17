@@ -17,6 +17,7 @@ package jitter
 import (
 	"math"
 	"math/rand"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -258,6 +259,102 @@ func TestFlushDropsIncomplete(t *testing.T) {
 	})
 }
 
+// A duplicate that arrives while its original waits behind a gap must be
+// discarded. It used to be played after the original and counted as 65535
+// lost. Nothing is lost, so it must not reach the packet-loss handler.
+func TestDuplicateBehindGap(t *testing.T) {
+	out := make(chan []ExtPacket, 10)
+	losses := 0
+	b := NewBuffer(&testDepacketizer{}, testBufferLatency, chanFunc(t, out),
+		WithPacketLossHandler(func(_, _ uint64) { losses++ }))
+	s := newTestStream()
+
+	b.Push(s.gen(true, true))
+	checkSample(t, out, 1)
+
+	_ = s.gen(true, true) // lost: the next packets wait behind the gap
+
+	p2 := s.gen(true, true)
+	b.Push(p2)
+	b.Push(p2) // duplicate of the tail
+	p3 := s.gen(true, true)
+	b.Push(p3)
+	b.Push(p2) // duplicate of the head
+	b.Push(s.gen(true, true))
+	b.Push(p3) // duplicate in the middle
+	checkSample(t, out, 0)
+	require.Zero(t, losses, "a duplicate is not a loss")
+
+	b.Flush()
+	for range 3 {
+		checkSample(t, out, 1)
+	}
+	checkSample(t, out, 0)
+
+	checkStats(t, b, &BufferStats{
+		PacketsPushed:    7,
+		PacketsLost:      1,
+		PacketsPopped:    4,
+		SamplesPopped:    4,
+		PacketsDuplicate: 3,
+	})
+}
+
+// A copy of the last released packet is a duplicate, not a drop.
+func TestDuplicateAfterRelease(t *testing.T) {
+	out := make(chan []ExtPacket, 10)
+	losses := 0
+	b := NewBuffer(&testDepacketizer{}, testBufferLatency, chanFunc(t, out),
+		WithPacketLossHandler(func(_, _ uint64) { losses++ }))
+	s := newTestStream()
+
+	p1 := s.gen(true, true)
+	b.Push(p1)
+	b.Push(p1)
+	b.Push(p1)
+	checkSample(t, out, 1)
+	checkSample(t, out, 0)
+
+	b.Push(s.gen(true, true))
+	checkSample(t, out, 1)
+	require.Zero(t, losses, "a duplicate is not a loss")
+
+	b.Push(p1) // older than the last released packet
+	checkSample(t, out, 0)
+	require.Equal(t, 1, losses)
+
+	checkStats(t, b, &BufferStats{
+		PacketsPushed:    5,
+		PacketsDropped:   1,
+		PacketsPopped:    2,
+		SamplesPopped:    2,
+		PacketsDuplicate: 2,
+	})
+}
+
+// A duplicate inside a multi-packet frame, such as a NACK retransmission plus
+// the late original on video, must not break the frame. Without the check the
+// repeated sequence number fails isComplete and the whole frame is dropped.
+func TestDuplicateInFrame(t *testing.T) {
+	out := make(chan []ExtPacket, 10)
+	b := NewBuffer(&testDepacketizer{}, testBufferLatency, chanFunc(t, out))
+	s := newTestStream()
+
+	b.Push(s.gen(true, false))
+	mid := s.gen(false, false)
+	b.Push(mid)
+	b.Push(mid) // duplicate inside the frame
+	b.Push(s.gen(false, true))
+	checkSample(t, out, 3)
+
+	checkStats(t, b, &BufferStats{
+		PacketsPushed:    4,
+		PacketsPopped:    3,
+		SamplesPopped:    1,
+		PacketsDuplicate: 1,
+	})
+}
+
 func TestFlushReportsLoss(t *testing.T) {
 	out := make(chan []ExtPacket, 10)
 	losses := 0
@@ -292,6 +389,176 @@ func TestFlushReportsLoss(t *testing.T) {
 	})
 }
 
+// Padding-only packets between samples hold nothing back and are not a loss.
+func TestPaddingBetweenSamples(t *testing.T) {
+	out := make(chan []ExtPacket, 10)
+	losses := 0
+	b := NewBuffer(&testDepacketizer{}, testBufferLatency, chanFunc(t, out),
+		WithPacketLossHandler(func(_, _ uint64) { losses++ }))
+	s := newTestStream()
+
+	b.Push(s.gen(true, false))
+	b.Push(s.gen(false, true))
+	checkSample(t, out, 2)
+
+	b.Push(s.padding())
+	checkSample(t, out, 0)
+	require.Zero(t, b.Size())
+
+	b.Push(s.gen(true, false))
+	b.Push(s.gen(false, true))
+	checkSample(t, out, 2)
+
+	for range 3 {
+		b.Push(s.padding())
+	}
+	b.Push(s.gen(true, true))
+	checkSample(t, out, 1)
+
+	require.Zero(t, losses)
+	require.Zero(t, b.Size())
+	require.Equal(t, uint64(4), b.Stats().PaddingPushed)
+	checkStats(t, b, &BufferStats{
+		PacketsPushed: 9,
+		PacketsPopped: 9,
+		SamplesPopped: 3,
+	})
+}
+
+// Padding that arrives ahead of the previous sample's tail is released right
+// after that sample.
+func TestPaddingBeforeSampleTail(t *testing.T) {
+	out := make(chan []ExtPacket, 10)
+	losses := 0
+	b := NewBuffer(&testDepacketizer{}, testBufferLatency, chanFunc(t, out),
+		WithPacketLossHandler(func(_, _ uint64) { losses++ }))
+	s := newTestStream()
+
+	b.Push(s.gen(true, true))
+	checkSample(t, out, 1)
+
+	head := s.gen(true, false)
+	tail := s.gen(false, true)
+	padding := s.padding()
+
+	b.Push(head)
+	b.Push(padding)
+	checkSample(t, out, 0)
+
+	b.Push(tail)
+	checkSample(t, out, 2)
+	require.Zero(t, b.Size())
+
+	b.Push(s.gen(true, true))
+	checkSample(t, out, 1)
+
+	require.Zero(t, losses)
+	checkStats(t, b, &BufferStats{
+		PacketsPushed:    5,
+		PacketsPopped:    5,
+		SamplesPopped:    3,
+		PacketsReordered: 1,
+	})
+}
+
+// Padding behind a dropped incomplete sample is released with it and is not
+// counted as a second drop.
+func TestPaddingAfterDroppedSample(t *testing.T) {
+	out := make(chan []ExtPacket, 10)
+	var losses atomic.Int32
+	b := NewBuffer(&testDepacketizer{}, testBufferLatency, chanFunc(t, out),
+		WithPacketLossHandler(func(_, _ uint64) { losses.Add(1) }))
+	s := newTestStream()
+
+	b.Push(s.gen(true, true))
+	checkSample(t, out, 1)
+
+	// missing head
+	_ = s.gen(true, false)
+	b.Push(s.gen(false, true))
+	b.Push(s.padding())
+	b.Push(s.gen(true, false))
+	b.Push(s.gen(false, true))
+	checkSample(t, out, 0)
+
+	// latency
+	time.Sleep(time.Second)
+	checkSample(t, out, 2)
+
+	require.Equal(t, int32(1), losses.Load())
+	checkStats(t, b, &BufferStats{
+		PacketsPushed:  5,
+		PacketsLost:    1,
+		PacketsDropped: 1,
+		PacketsPopped:  4,
+		SamplesPopped:  2,
+	})
+}
+
+// A copy of the last media packet is a duplicate, not a drop, when padding
+// has been released after it.
+func TestDuplicateAfterPadding(t *testing.T) {
+	out := make(chan []ExtPacket, 10)
+	losses := 0
+	b := NewBuffer(&testDepacketizer{}, testBufferLatency, chanFunc(t, out),
+		WithPacketLossHandler(func(_, _ uint64) { losses++ }))
+	s := newTestStream()
+
+	b.Push(s.gen(true, false))
+	tail := s.gen(false, true)
+	b.Push(tail)
+	checkSample(t, out, 2)
+
+	b.Push(s.padding())
+	b.Push(tail)
+	checkSample(t, out, 0)
+
+	b.Push(s.gen(true, true))
+	checkSample(t, out, 1)
+
+	require.Zero(t, losses)
+	checkStats(t, b, &BufferStats{
+		PacketsPushed:    5,
+		PacketsPopped:    4,
+		SamplesPopped:    2,
+		PacketsDuplicate: 1,
+	})
+}
+
+// A packet with the padding bit set and a payload is media: it is delivered in
+// its sample, and counted like any other packet when it is a duplicate or late.
+func TestPaddedMedia(t *testing.T) {
+	out := make(chan []ExtPacket, 10)
+	losses := 0
+	b := NewBuffer(&testDepacketizer{}, testBufferLatency, chanFunc(t, out),
+		WithPacketLossHandler(func(_, _ uint64) { losses++ }))
+	s := newTestStream()
+
+	head := s.padded(true, false)
+	b.Push(head)
+	b.Push(s.padded(false, false))
+	tail := s.padded(false, true)
+	b.Push(tail)
+	checkSample(t, out, 3)
+
+	b.Push(tail) // copy of the last released packet
+	checkSample(t, out, 0)
+	require.Zero(t, losses, "a duplicate is not a loss")
+
+	b.Push(head) // older than the last released packet
+	checkSample(t, out, 0)
+	require.Equal(t, 1, losses)
+
+	require.Zero(t, b.Stats().PaddingPushed)
+	checkStats(t, b, &BufferStats{
+		PacketsPushed:    5,
+		PacketsDropped:   1,
+		PacketsPopped:    3,
+		SamplesPopped:    1,
+		PacketsDuplicate: 1,
+	})
+}
+
 // An out-of-order packet put back in sequence must be counted, and reported.
 func TestPacketsReordered(t *testing.T) {
 	out := make(chan []ExtPacket, 10)
@@ -319,117 +586,160 @@ func TestPacketsReordered(t *testing.T) {
 	require.Equal(t, 1, notified, "stats handler should report the reorder")
 }
 
-func TestSequenceRestart(t *testing.T) {
-	delivered := 0
-	b := NewBuffer(&testDepacketizer{}, testBufferLatency,
-		func(pkts []ExtPacket) { delivered += len(pkts) }, WithSequenceRestartDetection())
-	defer b.Close()
-
-	push := func(seq uint16) {
-		s := &stream{ssrc: 0xc1a417, seq: seq}
-		b.Push(s.gen(true, true))
-	}
-	for i := 0; i <= 349; i++ { // partial first loop
-		push(uint16(i))
-	}
-	for loop := 0; loop < 2; loop++ { // two full loops
-		for i := 0; i <= 801; i++ {
-			push(uint16(i))
-		}
-	}
-	for i := 0; i <= 999; i++ { // final segment, runs past the loop point
-		push(uint16(i))
-	}
-
-	// each restart costs the packets seen before the run is recognised
-	lost := uint64(3 * (sequenceRestartRun - 1))
-	checkStats(t, b, &BufferStats{
-		PacketsPushed:    2954,
-		PacketsDropped:   lost,
-		PacketsPopped:    2954 - lost,
-		SamplesPopped:    2954 - lost,
-		SequenceRestarts: 3,
-	})
-	require.Equal(t, int(2954-lost), delivered)
+// lineTest pushes packets on one SSRC with arrival times, as an audio sender
+// would, and counts delivery per source. The source is carried in the RTP
+// timestamp.
+type lineTest struct {
+	b    *Buffer
+	t0   time.Time
+	n    int // next slot for run
+	got  map[uint32]int
+	seqs []uint16
 }
 
-// A false positive rewinds prevSN into the stale burst and replays the rest.
-func TestSequenceRestartFalsePositive(t *testing.T) {
-	var got []uint16
-	b := NewBuffer(&testDepacketizer{}, testBufferLatency, func(p []ExtPacket) {
+const (
+	srcA = 'A'
+	srcB = 'B'
+)
+
+func newLineTest(opts ...Option) *lineTest {
+	l := &lineTest{t0: time.Now().Add(-time.Hour), got: map[uint32]int{}}
+	l.b = NewBuffer(&testDepacketizer{}, testBufferLatency, func(p []ExtPacket) {
 		for _, x := range p {
-			got = append(got, x.SequenceNumber)
+			l.got[x.Timestamp]++
+			l.seqs = append(l.seqs, x.SequenceNumber)
 		}
-	}, WithSequenceRestartDetection())
-	defer b.Close()
-	push := func(seq uint16) { s := &stream{ssrc: 7, seq: seq}; b.Push(s.gen(true, true)) }
+	}, append(opts, WithSequenceRestartDetection())...)
+	return l
+}
 
-	for i := 100; i <= 300; i++ { // healthy stream, prevSN = 300
-		push(uint16(i))
-	}
-	n := len(got)
-	for i := 150; i <= 250; i++ { // one long ascending run of late packets
-		push(uint16(i))
-	}
+func (l *lineTest) push(at time.Duration, seq int, src uint32) {
+	pkt := (&stream{ssrc: 7, seq: uint16(seq)}).gen(true, true)
+	pkt.Timestamp = src
+	l.b.PushAt(pkt, l.t0.Add(at))
+}
 
-	first := uint16(150 + sequenceRestartRun - 1) // trips the run
-	require.Equal(t, uint64(1), b.Stats().SequenceRestarts)
-	require.Equal(t, uint64(sequenceRestartRun-1), b.Stats().PacketsDropped)
-	require.Equal(t, first, got[n], "first replayed packet")
-	require.Len(t, got[n:], 250-int(first)+1, "rest of the burst is replayed")
+// run pushes sequence numbers first..last from srcA, one per 20ms slot.
+func (l *lineTest) run(first, last int) {
+	for i := first; i <= last; i++ {
+		l.push(slot(l.n), i, srcA)
+		l.n++
+	}
+}
+
+func slot(i int) time.Duration { return time.Duration(i) * 20 * time.Millisecond }
+
+// A media file looping back to sequence 0 on the same SSRC.
+// The old line stops, so the new one takes over once it
+// has been quiet for lineQuiet: two packets per restart.
+func TestSequenceRestart(t *testing.T) {
+	l := newLineTest()
+	defer l.b.Close()
+
+	l.run(0, 349)
+	l.run(0, 801)
+	l.run(0, 801)
+	l.run(0, 999)
+
+	checkStats(t, l.b, &BufferStats{
+		PacketsPushed:    2954,
+		PacketsDropped:   6,
+		PacketsPopped:    2948,
+		SamplesPopped:    2948,
+		SequenceRestarts: 3,
+		PacketsStray:     6,
+	})
 }
 
 // A transfer can re-anchor the same SSRC far behind prevSN, beyond the reorder
-// window. That cannot be a late packet, so it resyncs after a short run instead
-// of the full sequenceRestartRun. Captured call: 21294 -> 12676.
+// window. Captured call: 21294 -> 12676.
 func TestSequenceRestartFar(t *testing.T) {
-	var got []uint16
-	b := NewBuffer(&testDepacketizer{}, testBufferLatency, func(p []ExtPacket) {
-		for _, x := range p {
-			got = append(got, x.SequenceNumber)
-		}
-	}, WithSequenceRestartDetection())
-	defer b.Close()
-	push := func(seq uint16) { s := &stream{ssrc: 7, seq: seq}; b.Push(s.gen(true, true)) }
+	l := newLineTest()
+	defer l.b.Close()
 
-	for i := 21245; i <= 21294; i++ {
-		push(uint16(i))
-	}
-	for i := 12676; i < 12676+50; i++ {
-		push(uint16(i))
-	}
+	l.run(21245, 21294)
+	l.run(12676, 12725)
 
-	lost := uint64(farSequenceRestartRun - 1)
-	checkStats(t, b, &BufferStats{
+	checkStats(t, l.b, &BufferStats{
 		PacketsPushed:    100,
-		PacketsDropped:   lost,
-		PacketsPopped:    100 - lost,
-		SamplesPopped:    100 - lost,
+		PacketsDropped:   2,
+		PacketsPopped:    98,
+		SamplesPopped:    98,
 		SequenceRestarts: 1,
+		PacketsStray:     2,
 	})
-	require.Equal(t, uint16(12676+lost), got[50], "new stream resumes after the short run")
+	require.Equal(t, uint16(12678), l.seqs[50])
 }
 
 // A lone stale packet from beyond the window must not rewind the stream.
 func TestSequenceRestartFarStray(t *testing.T) {
-	b := NewBuffer(&testDepacketizer{}, testBufferLatency, func([]ExtPacket) {}, WithSequenceRestartDetection())
-	defer b.Close()
-	push := func(seq uint16) { s := &stream{ssrc: 7, seq: seq}; b.Push(s.gen(true, true)) }
+	l := newLineTest()
+	defer l.b.Close()
 
-	for i := 21245; i <= 21294; i++ {
-		push(uint16(i))
-	}
-	push(12676)
-	for i := 21295; i < 21295+50; i++ {
-		push(uint16(i))
-	}
+	l.run(21245, 21294)
+	l.push(slot(l.n)-10*time.Millisecond, 12676, srcA)
+	l.run(21295, 21344)
 
-	checkStats(t, b, &BufferStats{
+	checkStats(t, l.b, &BufferStats{
 		PacketsPushed:  101,
 		PacketsDropped: 1,
 		PacketsPopped:  100,
 		SamplesPopped:  100,
+		PacketsStray:   1,
 	})
+}
+
+// Each stray must be reported to the stats handler. A call can drop thousands
+// of strays with no switch, reorder or restart to carry the count.
+func TestSequenceStrayNotified(t *testing.T) {
+	var last BufferStats
+	l := newLineTest(WithStatsHandler(func(st *BufferStats) { last = *st }))
+	defer l.b.Close()
+
+	l.run(21245, 21294)
+	l.push(slot(l.n)-10*time.Millisecond, 12676, srcA)
+	l.run(21295, 21344)
+
+	require.Equal(t, uint64(1), last.PacketsStray)
+	require.Equal(t, uint64(1), last.PacketsDropped)
+}
+
+// Late packets close behind the line are expired as usual, not a new line.
+func TestSequenceLateBurst(t *testing.T) {
+	l := newLineTest()
+	defer l.b.Close()
+
+	l.run(100, 300)
+	for i := 250; i <= 299; i++ { // all at once
+		l.push(slot(l.n), i, srcA)
+	}
+	l.run(301, 350)
+
+	checkStats(t, l.b, &BufferStats{
+		PacketsPushed:  301,
+		PacketsDropped: 50,
+		PacketsPopped:  251,
+		SamplesPopped:  251,
+	})
+}
+
+// A burst further behind than lineBehind, arriving back-to-back, out-delivers
+// the live line and is taken for a new one. Not seen on audio, which is why
+// detection is opt-in: on video this is a NACK burst for a lost keyframe.
+func TestSequenceLateBurstFalsePositive(t *testing.T) {
+	l := newLineTest()
+	defer l.b.Close()
+
+	l.run(100, 300)
+	n := len(l.seqs)
+	for i := 150; i <= 250; i++ { // all at once
+		l.push(slot(l.n), i, srcA)
+	}
+
+	// the live line has 15 packets in lineWindow, so the burst wins at 30
+	require.Equal(t, uint64(1), l.b.Stats().SequenceRestarts)
+	require.Equal(t, uint64(29), l.b.Stats().PacketsStray)
+	require.Equal(t, []uint16{179, 250}, []uint16{l.seqs[n], l.seqs[len(l.seqs)-1]})
 }
 
 // Restart detection is opt-in: by default a restart is discarded as expired
@@ -442,19 +752,124 @@ func TestSequenceRestartDisabled(t *testing.T) {
 	for i := 21245; i <= 21294; i++ {
 		push(uint16(i))
 	}
-	for i := 21000; i < 21000+sequenceRestartRun; i++ { // near run
+	for i := 21000; i < 21000+20; i++ { // near run
 		push(uint16(i))
 	}
-	for i := 12676; i < 12676+farSequenceRestartRun; i++ { // far run
+	for i := 12676; i < 12676+2; i++ { // far run
 		push(uint16(i))
 	}
 
 	checkStats(t, b, &BufferStats{
-		PacketsPushed:  50 + sequenceRestartRun + farSequenceRestartRun,
-		PacketsDropped: sequenceRestartRun + farSequenceRestartRun,
+		PacketsPushed:  72,
+		PacketsDropped: 22,
 		PacketsPopped:  50,
 		SamplesPopped:  50,
 	})
+}
+
+// Silence suppression stops packets without a new line, and real loss is a
+// gap on the same line.
+func TestLineSilenceAndLoss(t *testing.T) {
+	l := newLineTest()
+	defer l.b.Close()
+
+	for i := 0; i < 10; i++ { // 1s talk, 1s silence
+		l.run(1000+50*i, 1049+50*i)
+		l.n += 50
+	}
+	l.run(1892, 2000) // 392 lost
+
+	checkStats(t, l.b, &BufferStats{
+		PacketsPushed: 609,
+		PacketsLost:   392,
+		PacketsPopped: 609,
+		SamplesPopped: 609,
+	})
+}
+
+// Two sources on one SSRC, each slot 20ms. gen returns the sequence numbers A
+// and B send in slot i, or -1; B arrives delay after A.
+func TestTwoLines(t *testing.T) {
+	pause := func(i, from, n int) bool { return i >= from && i < from+n }
+	sparse := func(i int) bool { return i%9 == 4 || i%9 == 5 } // 2 of 9 slots
+	or := func(ok bool, seq int) int {
+		if ok {
+			return seq
+		}
+		return -1
+	}
+	silentSeq := 999
+	for _, c := range []struct {
+		name     string
+		slots    int
+		delay    time.Duration
+		gen      func(i int) (a, b int)
+		a, b     int // packets delivered
+		restarts uint64
+	}{
+		// B2BUA interleaving a sparse second source 392 ahead
+		{"sparse ahead", 1500, 4 * time.Millisecond, func(i int) (int, int) {
+			return or(i < 500 || i%9 != 4, 1000+i), or(i >= 500 && sparse(i), 1392+i)
+		}, 1389, 0, 0},
+		// two full-rate lines: nothing to prefer, so the playing one stays
+		{"dense ahead", 1500, 4 * time.Millisecond, func(i int) (int, int) {
+			return 1000 + i, or(i >= 500, 1392+i)
+		}, 1500, 0, 0},
+		// the playing line trickles: the full-rate line takes over, ahead in the
+		// first quiet gap as loss, behind on rate as a restart
+		{"trickle, B ahead", 1500, 4 * time.Millisecond, func(i int) (int, int) {
+			return or(i < 500 || i%9 < 2, 1000+i), or(i >= 500, 1392+i)
+		}, 500, 998, 0},
+		{"trickle, B behind", 1500, 4 * time.Millisecond, func(i int) (int, int) {
+			return or(i < 500 || i%9 < 2, 1000+i), or(i >= 500, 608+i)
+		}, 500, 998, 1},
+		// new source on the same SSRC, the old one trailing for 55ms
+		{"handover", 1500, 25 * time.Millisecond, func(i int) (int, int) {
+			return or(i <= 504, 1000+i), or(i >= 500, 1500+i)
+		}, 505, 994, 0},
+		// a 500ms pause on A is too short for the parallel sparse line to take over
+		{"sparse ahead, A silent", 1500, 4 * time.Millisecond, func(i int) (int, int) {
+			a := -1
+			if (i < 500 || i%9 != 4) && !pause(i, 900, 25) {
+				silentSeq++
+				a = silentSeq
+			}
+			return a, or(i >= 500 && sparse(i), 1392+i)
+		}, 1367, 0, 0},
+		// two full-rate lines for the whole call: a loss
+		// burst on A does not hand over the call, a 1s outage does
+		{"parallel, A loses 120ms", 600, 10 * time.Millisecond, func(i int) (int, int) {
+			return or(!pause(i, 200, 6), 1630+i), 1000 + i
+		}, 594, 0, 0},
+		{"parallel, A loses 300ms", 600, 10 * time.Millisecond, func(i int) (int, int) {
+			return or(!pause(i, 200, 15), 1630+i), 1000 + i
+		}, 585, 0, 0},
+		{"parallel, A loses 1s", 600, 10 * time.Millisecond, func(i int) (int, int) {
+			return or(!pause(i, 200, 50), 1630+i), 1000 + i
+		}, 200, 376, 1},
+		// a sparse line at one packet per second, ahead of A until A catches up
+		// with it. Near the crossing it is within lineAhead of A but continues
+		// its own line, so it stays stray.
+		{"sparse crossing", 200, 4 * time.Millisecond, func(i int) (int, int) {
+			return 1000 + i, or(i%50 == 0, 1120+i/50)
+		}, 200, 0, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			l := newLineTest()
+			defer l.b.Close()
+			for i := 0; i < c.slots; i++ {
+				a, b := c.gen(i)
+				if a >= 0 {
+					l.push(slot(i), a, srcA)
+				}
+				if b >= 0 {
+					l.push(slot(i)+c.delay, b, srcB)
+				}
+			}
+			require.Equal(t, []int{c.a, c.b}, []int{l.got[srcA], l.got[srcB]}, "delivered A, B")
+			require.Equal(t, c.restarts, l.b.Stats().SequenceRestarts)
+		})
+	}
 }
 
 // A finished stream sending late packets must not stall the active one.
@@ -551,6 +966,8 @@ func checkStats(t *testing.T, b *Buffer, expected *BufferStats) {
 	require.Equal(t, expected.SSRCSwitches, stats.SSRCSwitches)
 	require.Equal(t, expected.PacketsReordered, stats.PacketsReordered)
 	require.Equal(t, expected.SequenceRestarts, stats.SequenceRestarts)
+	require.Equal(t, expected.PacketsStray, stats.PacketsStray)
+	require.Equal(t, expected.PacketsDuplicate, stats.PacketsDuplicate)
 }
 
 type stream struct {
@@ -577,6 +994,26 @@ func (s *stream) gen(head, tail bool) *rtp.Packet {
 		copy(p.Payload, headerBytes)
 	}
 	s.seq++
+	return p
+}
+
+func (s *stream) padding() *rtp.Packet {
+	p := &rtp.Packet{
+		Header: rtp.Header{
+			Padding:        true,
+			SequenceNumber: s.seq,
+			SSRC:           s.ssrc,
+		},
+	}
+	s.seq++
+	return p
+}
+
+// padded returns a media packet that carries padding after its payload
+func (s *stream) padded(head, tail bool) *rtp.Packet {
+	p := s.gen(head, tail)
+	p.Padding = true
+	p.Header.PaddingSize = 4
 	return p
 }
 

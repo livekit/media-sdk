@@ -17,8 +17,11 @@ package srtp
 import (
 	"crypto/rand"
 	"fmt"
+	"io"
 	"net"
+	"slices"
 	"sync"
+	"sync/atomic"
 
 	prtp "github.com/pion/rtp"
 	"github.com/pion/srtp/v3"
@@ -132,7 +135,12 @@ type session struct {
 	s   *srtp.SessionSRTP
 
 	mu      sync.Mutex
-	streams []*srtp.ReadStreamSRTP
+	closed  bool
+	streams []*readStream
+	packets atomic.Uint64 // packets read so far; orders streams by their last activity
+
+	// afterAccept is a test hook, called after pion accepts a stream, but before it's tracked.
+	afterAccept func(r *srtp.ReadStreamSRTP)
 }
 
 func (s *session) OpenWriteStream() (rtp.WriteStream, error) {
@@ -148,22 +156,60 @@ func (s *session) AcceptStream() (rtp.ReadStream, uint32, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	s.mu.Lock() // TODO: move before accepting stream
+	if s.afterAccept != nil {
+		s.afterAccept(r)
+	}
+	rs := &readStream{s: s, r: r}
+	rs.lastPacket.Store(s.packets.Load())
+	s.mu.Lock()
+	if s.closed {
+		// Close already drained the stream list, so it won't close this stream.
+		s.mu.Unlock()
+		_ = r.Close()
+		return nil, 0, io.EOF
+	}
 	// pion/srtp does not close individual streams, keep track of them
-	s.streams = append(s.streams, r)
+	var evicted *readStream
+	if len(s.streams) >= rtp.MaxReadStreams {
+		// Same limit as rtp.Session: close the least recently active stream to make room for the new one.
+		evicted = s.removeIdleStreamLocked()
+	}
+	s.streams = append(s.streams, rs)
 	s.mu.Unlock()
-	return readStream{r: r}, ssrc, nil
+	if evicted != nil {
+		_ = evicted.r.Close() // its ReadRTP returns io.EOF
+	}
+	return rs, ssrc, nil
+}
+
+// removeIdleStreamLocked removes the least recently active stream from the session and returns it.
+// The caller must close it after releasing s.mu.
+// Must be called with s.mu held.
+func (s *session) removeIdleStreamLocked() *readStream {
+	if len(s.streams) == 0 {
+		return nil
+	}
+	i := 0
+	for j, o := range s.streams {
+		if o.lastPacket.Load() < s.streams[i].lastPacket.Load() {
+			i = j
+		}
+	}
+	r := s.streams[i]
+	s.streams = slices.Delete(s.streams, i, i+1)
+	return r
 }
 
 func (s *session) Close() error {
 	err := s.s.Close() // Stop packets first
 
 	s.mu.Lock()
+	s.closed = true
 	streams := s.streams
 	s.streams = nil
 	s.mu.Unlock()
 	for _, r := range streams {
-		_ = r.Close()
+		_ = r.r.Close()
 	}
 	return err
 }
@@ -181,15 +227,18 @@ func (w writeStream) WriteRTP(h *prtp.Header, payload []byte) (int, error) {
 }
 
 type readStream struct {
-	r *srtp.ReadStreamSRTP
+	s          *session
+	r          *srtp.ReadStreamSRTP
+	lastPacket atomic.Uint64 // value of session.packets when this stream last got a packet
 }
 
-func (r readStream) ReadRTP(h *prtp.Header, payload []byte) (int, error) {
+func (r *readStream) ReadRTP(h *prtp.Header, payload []byte) (int, error) {
 	buf := payload
 	n, err := r.r.Read(buf)
 	if err != nil {
 		return 0, err
 	}
+	r.lastPacket.Store(r.s.packets.Add(1))
 	var p rtp.Packet
 	if err = p.Unmarshal(buf[:n]); err != nil {
 		return 0, err

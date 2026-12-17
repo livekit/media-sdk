@@ -35,7 +35,8 @@ const (
 
 var (
 	// OfferLegacyRate forces DTMF to advertise/negotiate 8000 sample rate, even if the codec has a higher sample rate.
-	OfferLegacyRate = false
+	// Enabled by default: some peers support no other rate, and offering it as a fallback keeps DTMF working for them.
+	OfferLegacyRate = true
 )
 
 func init() {
@@ -95,6 +96,7 @@ const (
 	toneVolume  = math.MaxInt16 / 2
 
 	// eventDur is a duration of a DTMF tone. Tone is followed by a delay with the same duration.
+	// Both are rounded up to whole frames when sent (260ms with 20ms frames).
 	eventDur = 250 * time.Millisecond
 
 	// delayDur is a delay per each 'w' character in DTMF.
@@ -194,6 +196,7 @@ var charToEvent = map[byte]byte{
 	'5': code5, '6': code6, '7': code7, '8': code8, '9': code9,
 	'*': codeStar, '#': codeHash,
 	'a': codeA, 'b': codeB, 'c': codeC, 'd': codeD,
+	'A': codeA, 'B': codeB, 'C': codeC, 'D': codeD,
 }
 
 type Event struct {
@@ -264,10 +267,19 @@ func Encode(out []byte, ev Event) (int, error) {
 	return 4, nil
 }
 
+// roundTo rounds dt up to a multiple of step.
+func roundTo(dt, step time.Duration) time.Duration {
+	return (dt + step - 1) / step * step
+}
+
 // Write in-band (analog) and off-band (digital) DTMF tones to audio and RTP streams respectively.
 //
-// Digits may contain a special character 'w' which adds a 0.5 sec delay.
-func Write(ctx context.Context, audio media.Writer[media.PCM16Sample], events *rtp.Stream, eventsRate int, startTs uint32, digits string) error {
+// Each event is stamped with the next frame timestamp of the audio sharing its SeqWriter, taken at
+// the start of each digit, even when telephone-event is negotiated at a different clock rate.
+// Event durations are in eventsRate units, the negotiated telephone-event clock rate.
+//
+// Digits may contain a special character 'w' (or 'W') which adds a 0.5 sec delay.
+func Write(ctx context.Context, audio media.Writer[media.PCM16Sample], events *rtp.Stream, eventsRate int, digits string) error {
 	const framesPerSec = int(time.Second / rtp.DefFrameDur)
 	var (
 		buf    [4]byte
@@ -290,17 +302,12 @@ func Write(ctx context.Context, audio media.Writer[media.PCM16Sample], events *r
 		remaining time.Duration
 	)
 	setDelay := func(dt time.Duration) {
+		// Tones and delays are sent as whole frames, matching audio timestamps.
+		dt = roundTo(dt, step)
 		code, freq = 0xff, nil
 		remaining = dt
 		totalDur = dt
 		nextDelay = 0
-		if events != nil {
-			events.Delay(uint32(dt / (time.Second / time.Duration(eventsRate))))
-		}
-	}
-
-	if events != nil {
-		events.ResetTimestamp(startTs)
 	}
 
 	for {
@@ -321,11 +328,11 @@ func Write(ctx context.Context, audio media.Writer[media.PCM16Sample], events *r
 				}
 				b := digits[0]
 				digits = digits[1:]
-				if b == 'w' {
+				if b == 'w' || b == 'W' {
 					setDelay(delayDur)
 				} else {
 					code, freq = Tone(b)
-					remaining = eventDur
+					remaining = roundTo(eventDur, step)
 					nextDelay = eventDur
 					totalDur = remaining
 				}
@@ -357,7 +364,9 @@ func Write(ctx context.Context, audio media.Writer[media.PCM16Sample], events *r
 			if err != nil {
 				return err
 			}
-			// all packets for a digit must be sent with the same timestamp
+			if first {
+				events.SyncTimestamp()
+			}
 			err = events.WritePayloadAtCurrent(buf[:n], first)
 			if err != nil {
 				return err
@@ -370,8 +379,6 @@ func Write(ctx context.Context, audio media.Writer[media.PCM16Sample], events *r
 				if err = events.WritePayloadAtCurrent(buf[:n], first); err != nil {
 					return err
 				}
-				// advance the timestamp now
-				events.Delay(uint32(totalDur / (time.Second / time.Duration(eventsRate))))
 			}
 		}
 		remaining -= step

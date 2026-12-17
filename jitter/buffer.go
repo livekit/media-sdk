@@ -44,13 +44,12 @@ type Buffer struct {
 
 	initialized bool
 	prevSN      uint16
+	prevMediaSN uint16 // last released packet that is not padding-only
 	ssrc        uint32
 	hasSSRC     bool
 
-	detectRestarts bool   // see WithSequenceRestartDetection
-	restartRun     int    // consecutive expired packets, ascending
-	restartPrevSN  uint16 // sequence number of the last expired packet
-	restartFar     bool   // the run started beyond the reorder window
+	detectRestarts bool // see WithSequenceRestartDetection
+	lines          lineVote
 	head           *packet
 	tail           *packet
 
@@ -65,14 +64,16 @@ type Option func(*Buffer)
 
 type BufferStats struct {
 	PacketsPushed    uint64 // total packets pushed
-	PaddingPushed    uint64 // padding packets pushed
+	PaddingPushed    uint64 // padding-only packets pushed
 	PacketsLost      uint64 // packets lost
 	PacketsDropped   uint64 // packets dropped (incomplete)
 	PacketsPopped    uint64 // packets sent to handler
 	SamplesPopped    uint64 // samples sent to handler
 	SSRCSwitches     uint64 // times the buffer re-synced onto a new SSRC
 	PacketsReordered uint64 // packets put back in sequence
-	SequenceRestarts uint64 // sender restarted its sequence, same SSRC
+	SequenceRestarts uint64 // times the buffer re-synced onto another sequence line, same SSRC
+	PacketsStray     uint64 // packets dropped for belonging to a sequence line that is not playing (also in PacketsDropped)
+	PacketsDuplicate uint64 // packets discarded because the same sequence number is buffered or just released (not in PacketsDropped)
 }
 
 type PacketFunc func(packets []ExtPacket)
@@ -136,14 +137,16 @@ func WithStatsHandler(handler StatsFunc) Option {
 	}
 }
 
-// WithSequenceRestartDetection re-syncs when the sender restarts its sequence
-// numbering on the same SSRC, instead of discarding the new sequence until it
-// catches up to prevSN.
+// WithSequenceRestartDetection tracks sequence lines on the same SSRC: it
+// re-syncs when the sender restarts or re-anchors its sequence numbering,
+// instead of discarding the new sequence until it catches up to prevSN, and
+// keeps a second line interleaved on the SSRC from silencing the playing one.
 //
-// Detection counts packets, so it is only safe at audio packet rates. On video,
-// a late burst of retransmits (e.g. NACKs for a lost keyframe) can arrive
-// back-to-back with no live packet in between and be mistaken for a restart,
-// which drops the frame being assembled and stalls output for one latency.
+// Lines are compared by packet counts and arrival gaps tuned for audio, so it
+// is only safe at audio packet rates. On video, a late burst of retransmits
+// (e.g. NACKs for a lost keyframe) can arrive back-to-back and out-deliver the
+// live line, which drops the frame being assembled and stalls output for one
+// latency.
 func WithSequenceRestartDetection() Option {
 	return func(b *Buffer) {
 		b.detectRestarts = true
@@ -224,6 +227,8 @@ func (b *Buffer) statsLocked() *BufferStats {
 		SSRCSwitches:     b.stats.SSRCSwitches,
 		PacketsReordered: b.stats.PacketsReordered,
 		SequenceRestarts: b.stats.SequenceRestarts,
+		PacketsStray:     b.stats.PacketsStray,
+		PacketsDuplicate: b.stats.PacketsDuplicate,
 	}
 }
 
@@ -253,15 +258,8 @@ func (b *Buffer) switchStream(ssrc uint32) {
 	b.resetStream()
 
 	b.ssrc = ssrc
+	b.lines = lineVote{}
 	b.stats.SSRCSwitches++
-	b.notifyStats()
-}
-
-// restartStream re-syncs after a sequence restart on the same SSRC.
-func (b *Buffer) restartStream() {
-	b.resetStream()
-
-	b.stats.SequenceRestarts++
 	b.notifyStats()
 }
 
@@ -272,9 +270,7 @@ func (b *Buffer) resetStream() {
 
 	b.initialized = false
 	b.prevSN = 0
-	b.restartRun = 0
-	b.restartPrevSN = 0
-	b.restartFar = false
+	b.prevMediaSN = 0
 }
 
 // reordered records a packet that arrived out of sequence and is being placed
@@ -284,31 +280,23 @@ func (b *Buffer) reordered() {
 	b.notifyStats()
 }
 
-// sequenceRestart reports whether the expired packets so far look like a sender
-// restarting its sequence numbering. A restart keeps counting up with nothing
-// accepted in between; late packets stop expiring once they pass prevSN.
-// A run that starts beyond the reorder window cannot be late packets, so it
-// needs only farSequenceRestartRun.
+// duplicate discards a packet whose sequence number is already buffered.
+// Nothing is lost, so it is not a drop and does not call onPacketLoss: on
+// video that handler requests a keyframe, and a NACK retransmission must not.
 // Caller must hold b.mu.
-func (b *Buffer) sequenceRestart(sn uint16) bool {
-	if b.restartRun > 0 && !before(sn, b.restartPrevSN) && withinRange(sn, b.restartPrevSN) {
-		b.restartRun++
-	} else {
-		b.restartRun = 1
-		b.restartFar = !withinRange(sn, b.prevSN)
+func (b *Buffer) duplicate(pkt *rtp.Packet) {
+	if isPaddingOnly(pkt) {
+		return
 	}
-	b.restartPrevSN = sn
-
-	if b.restartFar {
-		return b.restartRun >= farSequenceRestartRun
-	}
-	return b.restartRun >= sequenceRestartRun
+	b.stats.PacketsDuplicate++
+	b.notifyStats()
 }
 
 // push adds a packet to the buffer
 func (b *Buffer) push(pkt *rtp.Packet, receivedAt time.Time) {
 	b.stats.PacketsPushed++
-	if pkt.Padding {
+	padding := isPaddingOnly(pkt)
+	if padding {
 		b.stats.PaddingPushed++
 		if !b.initialized {
 			return
@@ -324,21 +312,49 @@ func (b *Buffer) push(pkt *rtp.Packet, receivedAt time.Time) {
 		b.switchStream(pkt.SSRC)
 	}
 
-	if b.initialized && before(pkt.SequenceNumber, b.prevSN) {
-		if !b.detectRestarts || !b.sequenceRestart(pkt.SequenceNumber) {
-			// packet expired
-			if !pkt.Padding {
-				b.stats.PacketsDropped++
-				if b.onPacketLoss != nil {
-					b.onPacketLoss(b.stats.PacketsLost, b.stats.PacketsDropped)
-				}
+	if b.detectRestarts && !b.acceptLine(pkt.SequenceNumber, receivedAt) {
+		// stray from a sequence line that is not playing
+		if !padding {
+			b.stats.PacketsStray++
+			b.stats.PacketsDropped++
+			if b.onPacketLoss != nil {
+				b.onPacketLoss(b.stats.PacketsLost, b.stats.PacketsDropped)
 			}
+			// onPacketLoss does not carry PacketsStray
+			b.notifyStats()
+		}
+		return
+	}
+
+	// copy of the last released packet
+	if b.initialized && pkt.SequenceNumber == b.prevSN {
+		b.duplicate(pkt)
+		return
+	}
+
+	if b.initialized && before(pkt.SequenceNumber, b.prevSN) {
+		// copy of the last media packet, released ahead of padding
+		if pkt.SequenceNumber == b.prevMediaSN {
+			b.duplicate(pkt)
 			return
 		}
-		b.restartStream()
+		// packet expired
+		if !padding {
+			b.stats.PacketsDropped++
+			if b.onPacketLoss != nil {
+				b.onPacketLoss(b.stats.PacketsLost, b.stats.PacketsDropped)
+			}
+		}
+		return
 	}
-	// an accepted packet ends any run of expired ones
-	b.restartRun = 0
+
+	// A duplicate of a packet still waiting here, for example behind a gap,
+	// would otherwise be played twice and counted as ~65535 lost.
+	if b.head != nil && (pkt.SequenceNumber == b.head.extPacket.SequenceNumber ||
+		pkt.SequenceNumber == b.tail.extPacket.SequenceNumber) {
+		b.duplicate(pkt)
+		return
+	}
 
 	p := b.newPacket(pkt, receivedAt)
 
@@ -373,11 +389,16 @@ func (b *Buffer) push(pkt *rtp.Packet, receivedAt time.Time) {
 
 	case withinTailRange:
 		// insert, search from tail
-		b.reordered()
 		for c := b.tail.prev; c != nil; c = c.prev {
+			if pkt.SequenceNumber == c.extPacket.SequenceNumber {
+				b.free(p)
+				b.duplicate(pkt)
+				return
+			}
 			discont = !withinRange(pkt.SequenceNumber, c.extPacket.SequenceNumber)
 			if !before(pkt.SequenceNumber, c.extPacket.SequenceNumber) || discont {
 				// insert after c
+				b.reordered()
 				p.discont = discont && p.start
 				p.prev = c
 				p.next = c.next
@@ -389,11 +410,16 @@ func (b *Buffer) push(pkt *rtp.Packet, receivedAt time.Time) {
 
 	case withinHeadRange:
 		// insert, search from head
-		b.reordered()
 		for c := b.head.next; c != nil; c = c.next {
+			if pkt.SequenceNumber == c.extPacket.SequenceNumber {
+				b.free(p)
+				b.duplicate(pkt)
+				return
+			}
 			discont = !withinRange(pkt.SequenceNumber, c.extPacket.SequenceNumber)
 			if before(pkt.SequenceNumber, c.extPacket.SequenceNumber) || discont {
 				// insert before c
+				b.reordered()
 				p.prev = c.prev
 				p.next = c
 				c.prev.next = p
@@ -434,6 +460,7 @@ func (b *Buffer) popReady() {
 		if sample := b.popSample(); len(sample) > 0 {
 			b.onPacket(sample)
 		}
+		b.releasePadding()
 	}
 
 	if loss && b.onPacketLoss != nil {
@@ -459,6 +486,7 @@ func (b *Buffer) dropIncompleteExpired(expiry time.Time) {
 func (b *Buffer) dropIncomplete(expiry time.Time, force bool) bool {
 	dropped := false
 
+	b.releasePadding()
 	for b.head != nil && !b.head.isComplete() && (force || b.head.extPacket.ReceivedAt.Before(expiry)) {
 		if b.initialized && !b.head.discont {
 			b.stats.PacketsLost += missingBetween(b.head.extPacket.SequenceNumber, b.prevSN)
@@ -468,9 +496,20 @@ func (b *Buffer) dropIncomplete(expiry time.Time, force bool) bool {
 
 		dropped = true
 		b.stats.PacketsDropped++
+		b.releasePadding()
 	}
 
 	return dropped
+}
+
+// releasePadding removes padding-only packets at the head that directly follow
+// the last released packet. They belong to no sample, so it is not a drop.
+func (b *Buffer) releasePadding() {
+	for b.initialized && b.head != nil && isPaddingOnly(b.head.extPacket.Packet) &&
+		b.head.extPacket.SequenceNumber == b.prevSN+1 {
+		b.free(b.popHead())
+		b.stats.PacketsPopped++
+	}
 }
 
 // Flush drops all incomplete samples and emits any complete samples immediately.
@@ -517,7 +556,7 @@ func (b *Buffer) popSample() []ExtPacket {
 		c := b.popHead()
 		end = c.end
 
-		if !c.extPacket.Padding {
+		if !isPaddingOnly(c.extPacket.Packet) {
 			sample = append(sample, c.extPacket)
 		}
 
@@ -534,6 +573,9 @@ func (b *Buffer) popSample() []ExtPacket {
 func (b *Buffer) popHead() *packet {
 	c := b.head
 	b.prevSN = c.extPacket.SequenceNumber
+	if !isPaddingOnly(c.extPacket.Packet) {
+		b.prevMediaSN = b.prevSN
+	}
 	b.head = c.next
 	if b.head == nil {
 		b.tail = nil
@@ -542,18 +584,6 @@ func (b *Buffer) popHead() *packet {
 	}
 	return c
 }
-
-// sequenceRestartRun is how many consecutive ascending expired packets are read
-// as a sequence restart. At 20ms audio packets, a run this long needs the live
-// stream to go silent for ~400ms while old packets arrive in order, since any
-// accepted packet zeroes the run. At video rates it does not, hence opt-in.
-const sequenceRestartRun = 20
-
-// farSequenceRestartRun is the run needed when it starts beyond the reorder
-// window of prevSN. At audio rates a packet that far behind (~60s) is not late,
-// but a lone stale one should not rewind the stream, so it still takes a second
-// packet to confirm.
-const farSequenceRestartRun = 2
 
 // missingBetween returns how many packets are missing between prevSN and sn.
 // sn must be ahead of prevSN; equal or behind wraps the subtraction to ~65535.

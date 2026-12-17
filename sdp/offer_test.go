@@ -20,6 +20,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -603,9 +604,7 @@ func TestSDPMediaAnswer(t *testing.T) {
 	})
 
 	t.Run("legacy offer", func(t *testing.T) {
-		// Check compatibility path - offer DTMF at 8000, even if codec is 16000.
-		dtmf.OfferLegacyRate = true
-		defer func() { dtmf.OfferLegacyRate = false }()
+		// DTMF at 8000 is offered as a fallback by default, even if the codec is 16000.
 		g := media.NewCodecSet()
 		g.SetEnabled(amrwb.SDPNameOnly, true)
 		g.SetEnabled(dtmf.SDPNameOnly, true)
@@ -626,6 +625,34 @@ func TestSDPMediaAnswer(t *testing.T) {
 				{Key: "fmtp", Value: "102 0-16"},
 				{Key: "rtpmap", Value: "103 telephone-event/16000"},
 				{Key: "fmtp", Value: "103 0-16"},
+				{Key: "ptime", Value: "20"},
+				{Key: "sendrecv"},
+			},
+		}, offer)
+	})
+
+	t.Run("no legacy offer", func(t *testing.T) {
+		// DTMF at 8000 can be disabled if the codec is 16000.
+		dtmf.OfferLegacyRate = false
+		defer func() { dtmf.OfferLegacyRate = true }()
+		g := media.NewCodecSet()
+		g.SetEnabled(amrwb.SDPNameOnly, true)
+		g.SetEnabled(dtmf.SDPNameOnly, true)
+
+		_, offer, err := OfferMediaWith(g, port, EncryptionNone)
+		require.NoError(t, err)
+		require.Equal(t, &sdp.MediaDescription{
+			MediaName: sdp.MediaName{
+				Media:   "audio",
+				Port:    sdp.RangedPort{Value: port},
+				Protos:  []string{"RTP", "AVP"},
+				Formats: []string{"101", "102"},
+			},
+			Attributes: []sdp.Attribute{
+				{Key: "rtpmap", Value: "101 AMR-WB/16000"},
+				{Key: "fmtp", Value: "101 octet-align=0;mode-set=8"},
+				{Key: "rtpmap", Value: "102 telephone-event/16000"},
+				{Key: "fmtp", Value: "102 0-16"},
 				{Key: "ptime", Value: "20"},
 				{Key: "sendrecv"},
 			},
@@ -1397,4 +1424,39 @@ func TestNewOfferWithLocalProfiles(t *testing.T) {
 	require.Equal(t, mc1.Crypto.Keys.LocalMasterKey, mc2.Crypto.Keys.LocalMasterKey)
 	require.Equal(t, mc1.Crypto.Keys.LocalMasterSalt, mc2.Crypto.Keys.LocalMasterSalt)
 	require.NotEqual(t, mc1.Crypto.Keys.RemoteMasterKey, mc2.Crypto.Keys.RemoteMasterKey)
+}
+
+// RFC 3264, section 5: the o= session ID and version must fit in a signed 64-bit
+// integer, and the initial version must be less than 2^62-1. Strict parsers reject
+// offers that break this, so check the marshalled o= line the way such a parser would.
+func TestNewOfferWithOriginInRange(t *testing.T) {
+	// The local SDP built after the answer uses the session ID + 4 as its version,
+	// so the ID must stay 4 below the initial-version bound.
+	const maxSessionID = 1<<62 - 5
+	g := codecSet()
+	ip := netip.MustParseAddr("1.1.1.1")
+
+	// A uniform random uint64 lands at or above 2^63 half the time, so 1000 offers
+	// in range rule out the old behavior.
+	for range 1000 {
+		o, err := NewOfferWith(g, ip, 5000, EncryptionNone)
+		require.NoError(t, err)
+		data, err := o.SDP.Marshal()
+		require.NoError(t, err)
+
+		var origin []string
+		for _, line := range strings.Split(string(data), "\r\n") {
+			if strings.HasPrefix(line, "o=") {
+				origin = strings.Fields(line)
+				break
+			}
+		}
+		require.Len(t, origin, 6, "o= line")
+		for _, field := range origin[1:3] {
+			v, err := strconv.ParseInt(field, 10, 64)
+			require.NoError(t, err, "o= value %q must fit in a signed 64-bit integer", field)
+			require.Positive(t, v)
+			require.Less(t, v, int64(maxSessionID))
+		}
+	}
 }

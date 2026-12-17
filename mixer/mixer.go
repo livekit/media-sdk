@@ -122,6 +122,13 @@ func WithInputBufferFrames(frames int) MixerOptions {
 	}
 }
 
+// Raises each input's capacity to frames but keeps the start minimum; a later WithInputBufferFrames resets both.
+func WithInputBufferCapacity(frames int) MixerOptions {
+	return func(m *Mixer) {
+		m.inputBufferFrames = max(m.inputBufferFrames, frames)
+	}
+}
+
 func WithStats(stats *Stats) MixerOptions {
 	return func(m *Mixer) {
 		m.stats = stats
@@ -226,7 +233,10 @@ func (m *Mixer) mixOnce() {
 			m.stats.BlockedMixes.Add(1)
 			// Blocking, mimics behavior witohut channel
 			// TODO: Consider, carefully, dropping when blocked
-			m.outchan <- out
+			select {
+			case m.outchan <- out:
+			case <-m.stopped.Watch():
+			}
 		}
 	}
 }

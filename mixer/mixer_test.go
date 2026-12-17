@@ -221,3 +221,74 @@ func TestMixer(t *testing.T) {
 		m.CheckSampleN(steps)
 	})
 }
+
+func TestInputBufferCapacity(t *testing.T) {
+	const (
+		sampleRate   = 48000
+		frameSize    = sampleRate / 50
+		packetSize   = 6 * frameSize // one 120 ms opus packet
+		raisedFrames = packetSize/frameSize + 1
+	)
+	packet := make(msdk.PCM16Sample, packetSize)
+	for i := range packet {
+		packet[i] = int16(i + 1)
+	}
+
+	t.Run("raised capacity keeps the whole packet", func(t *testing.T) {
+		var sample msdk.PCM16Sample
+		m := newMixer(newTestWriter(&sample, sampleRate), frameSize, WithInputBufferCapacity(raisedFrames))
+		inp := m.NewInput()
+
+		require.NoError(t, inp.WriteSample(packet))
+		require.Zero(t, m.stats.InputSamplesDropped.Load())
+
+		var mixed msdk.PCM16Sample
+		for range packetSize / frameSize {
+			m.mixOnce()
+			mixed = append(mixed, sample...)
+		}
+		require.Equal(t, packet, mixed)
+	})
+
+	t.Run("raised capacity keeps the default start minimum", func(t *testing.T) {
+		var sample msdk.PCM16Sample
+		m := newMixer(newTestWriter(&sample, sampleRate), frameSize, WithInputBufferCapacity(raisedFrames))
+		inp := m.NewInput()
+
+		silence := make(msdk.PCM16Sample, frameSize)
+		for range DefaultInputBufferMin - 1 {
+			require.NoError(t, inp.WriteSample(packet[:frameSize]))
+		}
+		m.mixOnce()
+		require.Equal(t, silence, sample)
+
+		require.NoError(t, inp.WriteSample(packet[:frameSize]))
+		m.mixOnce()
+		require.Equal(t, packet[:frameSize], sample)
+	})
+}
+
+func TestStopUnblocksOutputChannel(t *testing.T) {
+	var sample msdk.PCM16Sample
+	// No start(): nothing drains outchan, as after Stop() ends writer().
+	m := newMixer(newTestWriter(&sample, 8000), 5, WithOutputChannel())
+	m.mixOnce() // fills the 1-deep channel
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m.mixOnce()
+	}()
+	select {
+	case <-done:
+		t.Fatal("mixOnce should block on a full output channel")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	m.Stop()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("mixOnce still blocked after Stop")
+	}
+}

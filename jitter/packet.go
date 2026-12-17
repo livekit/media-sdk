@@ -67,6 +67,12 @@ func (p *packet) isComplete() bool {
 	return false
 }
 
+// isPaddingOnly checks if the packet carries padding and no payload.
+// A packet with the padding bit set and a payload is media.
+func isPaddingOnly(pkt *rtp.Packet) bool {
+	return pkt.Padding && len(pkt.Payload) == 0
+}
+
 func (b *Buffer) free(pkt *packet) {
 	b.size--
 
