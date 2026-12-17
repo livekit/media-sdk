@@ -459,9 +459,10 @@ func TestSDPMediaAnswer(t *testing.T) {
 				},
 			},
 			exp: &AudioConfig{
-				// Pick AMR-WB, encoding matches, ignore other params.
+				// Pick AMR-WB, encoding matches, answer with the local mode-change-capability.
 				CodecInfo: dynamicCodec(g, 101, amrwb.SDPNameOnly, 16000, media.CodecConfig{SampleRate: 16000, Params: media.CodecParams{
 					{Key: "octet-align", Val: "0"}, {Key: "mode-set", Val: "8"},
+					{Key: "mode-change-capability", Val: "2"},
 				}}),
 			},
 		},
@@ -481,6 +482,7 @@ func TestSDPMediaAnswer(t *testing.T) {
 				// Pick AMR-WB in octet-aligned mode.
 				CodecInfo: dynamicCodec(g, 101, amrwb.SDPNameOnly, 16000, media.CodecConfig{SampleRate: 16000, Params: media.CodecParams{
 					{Key: "octet-align", Val: "1"}, {Key: "mode-set", Val: "8"},
+					{Key: "mode-change-capability", Val: "2"},
 				}}),
 			},
 		},
@@ -517,6 +519,7 @@ func TestSDPMediaAnswer(t *testing.T) {
 				// Pick AMR-WB and the highest mode available.
 				CodecInfo: dynamicCodec(g, 101, amrwb.SDPNameOnly, 16000, media.CodecConfig{SampleRate: 16000, Params: media.CodecParams{
 					{Key: "octet-align", Val: "0"}, {Key: "mode-set", Val: "0,1,2"},
+					{Key: "mode-change-capability", Val: "2"},
 				}}),
 			},
 		},
