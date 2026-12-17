@@ -120,8 +120,8 @@ type Resampler int
 const (
 	// ResamplerSoxr is libsoxr at low quality. It answers in DFT blocks, so a stream lags by 20-60 ms.
 	ResamplerSoxr Resampler = iota
-	// ResamplerSpeex is the speexdsp resampler at quality 8. It answers every write in full,
-	// behind a fixed 10 ms delay at 8 kHz, or 5 ms between 16 and 48 kHz.
+	// ResamplerSpeex is the speexdsp resampler. It answers every write in full, behind a fixed delay
+	// set by WithSpeexQuality: at the default, 10 ms at 8 kHz, or 5 ms between 16 and 48 kHz.
 	ResamplerSpeex
 	// ResamplerBeep is a pure Go resampler whose output does not depend on the build.
 	ResamplerBeep
@@ -142,7 +142,7 @@ func (r Resampler) String() string {
 type ResampleOption func(opts *resampleOptions)
 
 func newResampleOptions(opts []ResampleOption) resampleOptions {
-	opt := resampleOptions{Channels: 1}
+	opt := resampleOptions{Channels: 1, SpeexQuality: 8}
 	for _, o := range DefaultResampleOptions {
 		o(&opt)
 	}
@@ -174,6 +174,18 @@ func WithResampler(r Resampler) ResampleOption {
 	}
 }
 
+// WithSpeexQuality sets speex's quality, 0-10; other resamplers ignore it. The default, 8, is flat to
+// 0.96 of Nyquist behind 10 ms of delay at 8 kHz. 5 costs about half the CPU and half the delay, but droops
+// 1.8 dB at 0.9 of Nyquist. 10 doubles the CPU of 8 for SNR beyond what anyone hears.
+func WithSpeexQuality(q int) ResampleOption {
+	if q < 0 || q > 10 {
+		panic(fmt.Errorf("resample: invalid speex quality: %d", q))
+	}
+	return func(opts *resampleOptions) {
+		opts.SpeexQuality = q
+	}
+}
+
 // Deprecated: use WithResampler(ResamplerBeep), or WithResampler(ResamplerSoxr) for false.
 func WithPredictableResample(enable bool) ResampleOption {
 	if enable {
@@ -190,10 +202,11 @@ func WithResampleDump(inputName, outputName string) ResampleOption {
 }
 
 type resampleOptions struct {
-	Channels   int
-	Resampler  Resampler
-	DumpInput  string
-	DumpOutput string
+	Channels     int
+	Resampler    Resampler
+	SpeexQuality int
+	DumpInput    string
+	DumpOutput   string
 }
 
 // ResampleWriter returns a new writer that expects samples of a given sample rate

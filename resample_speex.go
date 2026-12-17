@@ -32,12 +32,9 @@ import (
 	"unsafe"
 )
 
-// Flat to 0.96 of Nyquist with ~110 dB SNR; quality 5 droops 1.8 dB at 0.9 of Nyquist, 10 doubles CPU.
-const speexQuality = 8
-
 // One-shot output lines up with the input: the filter delay is skipped at the start and pushed out at the end.
 func resampleBufferSpeex(dst PCM16Sample, dstSampleRate int, src PCM16Sample, srcSampleRate int, opts *resampleOptions) PCM16Sample {
-	r, err := newSpeex(dstSampleRate, srcSampleRate, opts.Channels)
+	r, err := newSpeex(dstSampleRate, srcSampleRate, opts.Channels, opts.SpeexQuality)
 	if err != nil {
 		panic(err)
 	}
@@ -58,7 +55,7 @@ func resampleBufferSpeex(dst PCM16Sample, dstSampleRate int, src PCM16Sample, sr
 func newResampleWriterSpeex(w WriteCloser[PCM16Sample], sampleRate int, opts *resampleOptions) WriteCloser[PCM16Sample] {
 	srcRate := sampleRate
 	dstRate := w.SampleRate()
-	r, err := newSpeex(dstRate, srcRate, opts.Channels)
+	r, err := newSpeex(dstRate, srcRate, opts.Channels, opts.SpeexQuality)
 	if err != nil {
 		panic(err)
 	}
@@ -174,9 +171,9 @@ func speexErr(e C.int) error {
 	return fmt.Errorf("speex resampler: %s", C.GoString(C.speex_resampler_strerror(e)))
 }
 
-func newSpeex(dstRate, srcRate, channels int) (*speexResampler, error) {
+func newSpeex(dstRate, srcRate, channels, quality int) (*speexResampler, error) {
 	var e C.int
-	p := C.speex_resampler_init(C.spx_uint32_t(channels), C.spx_uint32_t(srcRate), C.spx_uint32_t(dstRate), speexQuality, &e)
+	p := C.speex_resampler_init(C.spx_uint32_t(channels), C.spx_uint32_t(srcRate), C.spx_uint32_t(dstRate), C.int(quality), &e)
 	if p == nil {
 		return nil, speexErr(e)
 	}
