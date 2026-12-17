@@ -27,7 +27,7 @@ import (
 func TestSoxrReturnsOnPartialFrame(t *testing.T) {
 	const hangGuard = 10 * time.Second
 	var out PCM16Sample
-	w := newResampleWriter(NewPCM16BufferWriter(&out, 16000), 48000, &resampleOptions{Channels: 2}).(*resampleWriter)
+	w := newResampleWriterSoxr(NewPCM16BufferWriter(&out, 16000), 48000, &resampleOptions{Channels: 2}).(*resampleWriterSoxr)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -52,7 +52,7 @@ func TestResampleOptionsKeepDefaults(t *testing.T) {
 // soxr runs under every call's audio, so its cgo out-parameters must not move to the heap on each call.
 // This skips the writer because CI swaps its mutex for go-deadlock's, which allocates on Lock.
 func TestSoxrDoesNotAllocate(t *testing.T) {
-	w := newResampleWriter(&chunkCounter{}, 8000, &resampleOptions{Channels: 1}).(*resampleWriter)
+	w := newResampleWriterSoxr(&chunkCounter{}, 8000, &resampleOptions{Channels: 1}).(*resampleWriterSoxr)
 	frame := make(PCM16Sample, 160)
 	var out PCM16Sample
 	require.Zero(t, testing.AllocsPerRun(100, func() { out, _ = w.r.Resample(out[:0], frame) }))
