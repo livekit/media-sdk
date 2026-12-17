@@ -40,11 +40,13 @@ func CodecByPayloadType(typ byte) media.CodecType {
 }
 
 func HandlePayload(w media.BytesWriter, typ byte) HandlerCloser {
-	return &rawHandler{w: w, typ: typ}
+	at, _ := w.(media.TimestampBytesWriter)
+	return &rawHandler{w: w, at: at, typ: typ}
 }
 
 type rawHandler struct {
 	w   media.BytesWriter
+	at  media.TimestampBytesWriter // nil if w does not use timestamps
 	typ byte
 }
 
@@ -57,6 +59,9 @@ func (d *rawHandler) Close() {
 }
 
 func (d *rawHandler) HandleRTP(h *rtp.Header, payload []byte) error {
+	if d.at != nil {
+		return d.at.WriteRawAt(payload, h.Timestamp)
+	}
 	return d.w.WriteRaw(payload)
 }
 
