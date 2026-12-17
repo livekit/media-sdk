@@ -459,9 +459,10 @@ func TestSDPMediaAnswer(t *testing.T) {
 				},
 			},
 			exp: &AudioConfig{
-				// Pick AMR-WB, encoding matches, ignore other params.
+				// Pick AMR-WB, encoding matches, answer with the local mode-change-capability.
 				CodecInfo: dynamicCodec(g, 101, amrwb.SDPNameOnly, 16000, media.CodecConfig{SampleRate: 16000, Params: media.CodecParams{
 					{Key: "octet-align", Val: "0"}, {Key: "mode-set", Val: "8"},
+					{Key: "mode-change-capability", Val: "2"},
 				}}),
 			},
 		},
@@ -474,6 +475,26 @@ func TestSDPMediaAnswer(t *testing.T) {
 				Attributes: []sdp.Attribute{
 					{Key: "rtpmap", Value: "101 AMR-WB/16000"},
 					{Key: "fmtp", Value: "101 octet-align=1;mode-change-capability=2"},
+					{Key: "rtpmap", Value: "0 PCMU/8000"},
+				},
+			},
+			exp: &AudioConfig{
+				// Pick AMR-WB in octet-aligned mode.
+				CodecInfo: dynamicCodec(g, 101, amrwb.SDPNameOnly, 16000, media.CodecConfig{SampleRate: 16000, Params: media.CodecParams{
+					{Key: "octet-align", Val: "1"}, {Key: "mode-set", Val: "8"},
+					{Key: "mode-change-capability", Val: "2"},
+				}}),
+			},
+		},
+		{
+			name: "amrwb unknown octet align",
+			offer: sdp.MediaDescription{
+				MediaName: sdp.MediaName{
+					Formats: []string{"101", "0"},
+				},
+				Attributes: []sdp.Attribute{
+					{Key: "rtpmap", Value: "101 AMR-WB/16000"},
+					{Key: "fmtp", Value: "101 octet-align=2"},
 					{Key: "rtpmap", Value: "0 PCMU/8000"},
 				},
 			},
@@ -498,6 +519,7 @@ func TestSDPMediaAnswer(t *testing.T) {
 				// Pick AMR-WB and the highest mode available.
 				CodecInfo: dynamicCodec(g, 101, amrwb.SDPNameOnly, 16000, media.CodecConfig{SampleRate: 16000, Params: media.CodecParams{
 					{Key: "octet-align", Val: "0"}, {Key: "mode-set", Val: "0,1,2"},
+					{Key: "mode-change-capability", Val: "2"},
 				}}),
 			},
 		},
