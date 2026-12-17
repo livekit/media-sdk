@@ -144,8 +144,10 @@ func init() {
 				if s == "" {
 					continue
 				}
+				// The encoder cannot send a mode outside 0-8, and the
+				// mode-set must be answered unmodified, so reject it.
 				m, err := strconv.Atoi(s)
-				if err != nil {
+				if err != nil || m < 0 || m > int(amrwb.Mode24Kb) {
 					return media.CodecInfo{}, nil, false
 				}
 				maxMode = max(m, maxMode)
@@ -246,6 +248,9 @@ func (d *Decoder) Close() error {
 
 // WriteSample decodes one payload, which may hold several frames (RTP) or several storage frames.
 func (d *Decoder) WriteSample(in Sample) error {
+	if len(in) == 0 {
+		return nil // no frames, such as a padding-only RTP packet
+	}
 	var err error
 	d.buf, err = d.d.DecodePacket(d.buf[:0], in)
 	if len(d.buf) != 0 {
@@ -262,6 +267,9 @@ func (d *Decoder) WriteSample(in Sample) error {
 func (d *Decoder) WriteSampleAt(in Sample, ts uint32) error {
 	// A frame further back than this is a timestamp reset, not a repeat. Redundancy covers a few frames.
 	const resetTicks = SampleRate // 1s
+	if len(in) == 0 {
+		return nil // no frames, such as a padding-only RTP packet
+	}
 	if err := d.pkt.Unmarshal(d.format, in); err != nil {
 		return err
 	}

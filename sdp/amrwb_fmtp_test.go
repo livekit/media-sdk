@@ -194,6 +194,9 @@ func TestAMRWBRejectUnimplementedParams(t *testing.T) {
 		{"interleaving-zero-octet-aligned", "octet-align=1;interleaving=0", false, ""},
 		{"interleaving-valueless", "octet-align=1;interleaving", false, ""},
 		{"interleaving-mixed-case", "octet-align=1;INTERLEAVING=0", false, ""},
+		// AMR-WB speech modes are 0-8: the encoder cannot send any other.
+		{"mode-set-out-of-range", "octet-align=0;mode-set=0,1,9", false, ""},
+		{"mode-set-negative", "octet-align=0;mode-set=-1,2", false, ""},
 		// Disabled crc/robust-sorting values restate the defaults and must
 		// be accepted, and RFC 4867 8.3.1 requires the answer to return
 		// offered transport parameters unmodified, including an explicit

@@ -384,7 +384,8 @@ func TestDecodeMultiFramePayload(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		out := decodeAMR(t, format, []Sample{payload})
+		// An empty payload, such as a padding-only RTP packet, decodes to nothing.
+		out := decodeAMR(t, format, []Sample{nil, payload})
 		var n int
 		for _, s := range out {
 			n += len(s)
@@ -437,6 +438,9 @@ func TestDecodeSkipsRepeatedFrames(t *testing.T) {
 	}
 	// payload of n frames, built from the encoded ones.
 	payload := func(n int) []byte {
+		if n == 0 {
+			return nil // padding-only RTP packet
+		}
 		p := amrwb.Packet{CMR: amrwb.CMRNoRequest, Frames: frames[:n]}
 		b, err := p.Append(nil, format)
 		if err != nil {
@@ -460,6 +464,7 @@ func TestDecodeSkipsRepeatedFrames(t *testing.T) {
 		{"duplicate", []packet{{0, 1, 1}, {frame, 1, 1}, {frame, 1, 0}}},
 		{"late", []packet{{0, 1, 1}, {2 * frame, 1, 1}, {frame, 1, 0}, {3 * frame, 1, 1}}},
 		{"gap", []packet{{0, 1, 1}, {10 * frame, 1, 1}}},
+		{"empty", []packet{{0, 1, 1}, {frame, 0, 0}, {frame, 1, 1}}},
 		{"reset back", []packet{{100 * SampleRate, 1, 1}, {0, 1, 1}, {frame, 1, 1}}},
 		{"wraparound", []packet{{1<<32 - frame, 1, 1}, {0, 2, 2}}},
 	} {
