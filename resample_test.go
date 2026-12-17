@@ -297,6 +297,24 @@ func TestResampleStereoTinyWrite(t *testing.T) {
 			})
 			require.NoError(t, writeErr)
 			require.NoError(t, closeErr)
+			require.NotEmpty(t, out, "two frames round to one, but nothing came out")
+			require.Zero(t, len(out)%2)
+		})
+	}
+}
+
+// Resample appends to dst, so a caller may resample in place into the source's own array.
+func TestResampleIntoSourceBuffer(t *testing.T) {
+	const srcRate, dstRate = 16000, 48000
+	for _, rs := range resamplers {
+		t.Run(fmt.Sprintf("resampler=%v", rs), func(t *testing.T) {
+			src := make(media.PCM16Sample, srcRate/10, srcRate/10*dstRate/srcRate+1)
+			for i := range src {
+				src[i] = toneSample(leftTone, srcRate, i)
+			}
+			want := media.Resample(nil, dstRate, slices.Clone(src), srcRate, media.WithResampler(rs))
+			got := media.Resample(src[:0], dstRate, src, srcRate, media.WithResampler(rs))
+			require.Equal(t, want, got)
 		})
 	}
 }

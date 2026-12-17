@@ -40,6 +40,10 @@ func resampleBufferSpeex(dst PCM16Sample, dstSampleRate int, src PCM16Sample, sr
 	}
 	defer r.Close()
 	r.skipZeros()
+	// Speex writes into dst's spare capacity while it reads src, so they must not share memory.
+	if overlaps(dst[len(dst):cap(dst)], src) {
+		src = slices.Clone(src)
+	}
 	frames := len(src) / r.channels
 	want := len(dst) + (frames*dstSampleRate+srcSampleRate/2)/srcSampleRate*r.channels
 	dst, err = r.process(dst, src[:frames*r.channels], frames)
@@ -50,6 +54,15 @@ func resampleBufferSpeex(dst PCM16Sample, dstSampleRate int, src PCM16Sample, sr
 		panic(err)
 	}
 	return dst[:want]
+}
+
+func overlaps(a, b PCM16Sample) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	a0, b0 := uintptr(unsafe.Pointer(&a[0])), uintptr(unsafe.Pointer(&b[0]))
+	size := unsafe.Sizeof(a[0])
+	return a0 < b0+uintptr(len(b))*size && b0 < a0+uintptr(len(a))*size
 }
 
 func newResampleWriterSpeex(w WriteCloser[PCM16Sample], sampleRate int, opts *resampleOptions) WriteCloser[PCM16Sample] {
@@ -104,27 +117,31 @@ func (w *resampleWriterSpeex) Close() error {
 }
 
 // pushTail pushes out the filter delay, padded with silence to whole frames of the last write's size,
-// so the tail keeps the caller's framing.
+// so the tail keeps the caller's framing. A stream too short to make a frame has no framing to keep,
+// so its tail goes out as it is.
 func (w *resampleWriterSpeex) pushTail() error {
-	frame := w.lastChunk
-	if frame == 0 {
+	if w.out.inFrames == 0 {
 		return nil
 	}
 	ch := w.r.channels
 	buf, err := w.r.process(w.out.buf, nil, w.r.inputLatency())
-	need := (len(buf) + frame - 1) / frame * frame
-	for err == nil && len(buf) < need {
-		buf, err = w.r.process(buf, nil, (need-len(buf))/ch*w.srcRate/w.dstRate+1)
+	if frame := w.lastChunk; frame > 0 {
+		need := (len(buf) + frame - 1) / frame * frame
+		for err == nil && len(buf) < need {
+			buf, err = w.r.process(buf, nil, (need-len(buf))/ch*w.srcRate/w.dstRate+1)
+		}
+		if err == nil {
+			buf = buf[:need]
+			for range need / frame {
+				w.out.chunks = append(w.out.chunks, frame)
+			}
+		}
 	}
 	w.out.buf = buf
 	if err != nil {
 		return err
 	}
-	w.out.buf = buf[:need]
-	for range need / frame {
-		w.out.chunks = append(w.out.chunks, frame)
-	}
-	return w.out.flush(w.w)
+	return w.out.drain(w.w)
 }
 
 func (w *resampleWriterSpeex) WriteSample(data PCM16Sample) error {

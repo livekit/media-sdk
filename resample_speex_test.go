@@ -25,12 +25,15 @@ import (
 
 var speexQualities = []int{5, 8}
 
-func TestSpeexWriterDoesNotAllocate(t *testing.T) {
+// speex runs under every call's audio, so its cgo out-parameters must not move to the heap on each call.
+// This skips the writer because CI swaps its mutex for go-deadlock's, which allocates on Lock.
+func TestSpeexDoesNotAllocate(t *testing.T) {
 	for _, q := range speexQualities {
 		t.Run(fmt.Sprintf("q%d", q), func(t *testing.T) {
-			w := newResampleWriterSpeex(&chunkCounter{}, 8000, &resampleOptions{Channels: 1, SpeexQuality: q})
+			w := newResampleWriterSpeex(&chunkCounter{}, 8000, &resampleOptions{Channels: 1, SpeexQuality: q}).(*resampleWriterSpeex)
 			frame := make(PCM16Sample, 160)
-			require.Zero(t, testing.AllocsPerRun(100, func() { _ = w.WriteSample(frame) }))
+			var out PCM16Sample
+			require.Zero(t, testing.AllocsPerRun(100, func() { out, _ = w.r.process(out[:0], frame, len(frame)) }))
 		})
 	}
 }
