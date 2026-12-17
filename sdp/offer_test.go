@@ -1460,3 +1460,48 @@ func TestNewOfferWithOriginInRange(t *testing.T) {
 		}
 	}
 }
+
+// Each description of a continued session keeps the origin of the one
+// before it and raises the version by one.
+func TestWithPreviousOrigin(t *testing.T) {
+	ip := netip.MustParseAddr("203.0.113.5")
+	last := []byte("v=0\r\no=- 4242 4250 IN IP4 198.51.100.7\r\ns=LiveKit\r\nc=IN IP4 198.51.100.7\r\nt=0 0\r\nm=audio 10000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n")
+	prev, err := ParseOrigin(last)
+	require.NoError(t, err)
+	require.Equal(t, uint64(4242), prev.SessionID)
+	require.Equal(t, uint64(4250), prev.SessionVersion)
+
+	// A description without an origin is an error.
+	for _, bad := range []string{"not sdp", "", "v=0\r\n", "m=audio 10000 RTP/AVP 0\r\n"} {
+		_, err = ParseOrigin([]byte(bad))
+		require.Error(t, err, "%q", bad)
+	}
+
+	// The media lines are not parsed: a media type that Parse rejects is accepted.
+	fax := []byte("v=0\r\no=- 4242 4250 IN IP4 198.51.100.7\r\ns=LiveKit\r\nc=IN IP4 198.51.100.7\r\nt=0 0\r\nm=image 6056 UDP/TLS/UDPTL t38\r\n")
+	got, err := ParseOrigin(fax)
+	require.NoError(t, err)
+	require.Equal(t, prev, got)
+
+	want := prev
+	want.SessionVersion = 4251
+
+	offer, err := NewOffer(ip, 5000, EncryptionNone, WithPreviousOrigin(prev))
+	require.NoError(t, err)
+	require.Equal(t, want, offer.SDP.Origin)
+	require.Equal(t, uint64(4250), prev.SessionVersion, "the caller's origin is not changed")
+
+	remoteOffer, err := NewOffer(ip, 6000, EncryptionNone)
+	require.NoError(t, err)
+	answer, _, err := remoteOffer.Answer(ip, 5000, EncryptionNone, WithPreviousOrigin(prev))
+	require.NoError(t, err)
+	require.Equal(t, want, answer.SDP.Origin)
+
+	// The local description after an answer of the remote side.
+	remoteAnswer, _, err := offer.Answer(ip, 6000, EncryptionNone)
+	require.NoError(t, err)
+	_, local, err := remoteAnswer.ApplyWithLocal(offer, EncryptionNone, WithPreviousOrigin(offer.SDP.Origin))
+	require.NoError(t, err)
+	want.SessionVersion = 4252
+	require.Equal(t, want, local.Origin)
+}
