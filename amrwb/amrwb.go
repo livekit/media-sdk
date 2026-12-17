@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -159,15 +160,10 @@ func init() {
 			accepted.Add(paramModeSet, strconv.Itoa(int(mode)))
 		}
 
-		// max-red declares the redundancy its sender will use, and the
-		// answer is RECOMMENDED to keep the offered limitation (RFC 4867
-		// 8.3.1). The encoder never sends redundancy, so any offered limit
-		// holds; a malformed value is dropped instead of echoed.
-		if v, ok := getFold(paramMaxRed); ok {
-			if n, err := strconv.Atoi(v); err == nil && n >= 0 && n <= 65535 {
-				accepted.Add(paramMaxRed, v)
-			}
-		}
+		// max-red is declarative: it states the redundancy the sender of the
+		// SDP will use (RFC 4867 8.3.1). The encoder never sends redundancy,
+		// so this side always declares 0, whatever the peer offered.
+		accepted.Add(paramMaxRed, "0")
 
 		// The mode-change parameters are declarative: each describes the
 		// entity that includes them (RFC 4867 8.3.1), so the answer cannot
@@ -218,16 +214,21 @@ func Decode(w media.PCM16Writer, format amrwb.Format) Writer {
 		w = media.ResampleWriter(w, SampleRate)
 	}
 	return &Decoder{
-		w: w,
-		d: amrwb.NewDecoder(format),
+		w:      w,
+		d:      amrwb.NewDecoder(format),
+		format: format,
 	}
 }
 
 type Decoder struct {
-	w     media.PCM16Writer
-	d     *amrwb.Decoder
-	frame amrwb.PCMFrame
-	buf   media.PCM16Sample
+	w   media.PCM16Writer
+	d   *amrwb.Decoder
+	buf media.PCM16Sample
+
+	format  amrwb.Format
+	pkt     amrwb.Packet
+	started bool
+	lastTS  uint32 // RTP timestamp of the last decoded frame
 }
 
 func (d *Decoder) String() string {
@@ -243,24 +244,48 @@ func (d *Decoder) Close() error {
 	return d.w.Close()
 }
 
+// WriteSample decodes one payload, which may hold several frames (RTP) or several storage frames.
 func (d *Decoder) WriteSample(in Sample) error {
+	var err error
+	d.buf, err = d.d.DecodePacket(d.buf[:0], in)
+	if len(d.buf) != 0 {
+		if werr := d.w.WriteSample(d.buf); werr != nil {
+			return werr
+		}
+	}
+	return err
+}
+
+// WriteSampleAt decodes one RTP payload with its RTP timestamp, the timestamp of its first frame.
+// Frames at or before the last decoded one are skipped: they are redundant copies (RFC 4867 4.4)
+// or late packets whose time has already been played.
+func (d *Decoder) WriteSampleAt(in Sample, ts uint32) error {
+	// A frame further back than this is a timestamp reset, not a repeat. Redundancy covers a few frames.
+	const resetTicks = SampleRate // 1s
+	if err := d.pkt.Unmarshal(d.format, in); err != nil {
+		return err
+	}
 	d.buf = d.buf[:0]
-	var blockErr error
-	for len(in) > 0 {
-		n, err := d.d.Decode(&d.frame, in)
-		if err != nil {
-			blockErr = err
+	var err error
+	for i := range d.pkt.Frames {
+		fts := ts + uint32(i*amrwb.PCMFrameSize)
+		if back := int32(d.lastTS - fts); d.started && back >= 0 && back < resetTicks {
+			continue
+		}
+		d.started, d.lastTS = true, fts
+		n := len(d.buf)
+		d.buf = slices.Grow(d.buf, amrwb.PCMFrameSize)[:n+amrwb.PCMFrameSize]
+		if err = d.d.DecodeFrame((*amrwb.PCMFrame)(d.buf[n:]), &d.pkt.Frames[i]); err != nil {
+			d.buf = d.buf[:n]
 			break
 		}
-		in = in[n:]
-		d.buf = append(d.buf, d.frame[:]...)
 	}
 	if len(d.buf) != 0 {
-		if err := d.w.WriteSample(d.buf); err != nil {
-			return err
+		if werr := d.w.WriteSample(d.buf); werr != nil {
+			return werr
 		}
 	}
-	return blockErr
+	return err
 }
 
 func Encode(w Writer, format amrwb.Format) media.PCM16Writer {
@@ -297,6 +322,8 @@ func (e *Encoder) Close() error {
 	return e.w.Close()
 }
 
+// WriteSample encodes the samples in 20ms frames and writes each frame as its own payload.
+// Concatenated single-frame RTP payloads are not a valid multi-frame payload, so frames are never combined.
 func (e *Encoder) WriteSample(in media.PCM16Sample) error {
 	if len(in) == 0 {
 		return nil
@@ -307,7 +334,6 @@ func (e *Encoder) WriteSample(in media.PCM16Sample) error {
 		// The stream must be normalized with FullFrames by the caller instead.
 		blockErr = errors.New("amrwb: writing frame after a short previous frame")
 	}
-	e.buf = e.buf[:0]
 	for len(in) > 0 {
 		const n = amrwb.PCMFrameSize
 		if len(in) < n {
@@ -320,9 +346,11 @@ func (e *Encoder) WriteSample(in media.PCM16Sample) error {
 		}
 		frame := (*amrwb.PCMFrame)(in[:n])
 		in = in[n:]
-		e.buf = e.e.Encode(e.buf, frame)
-	}
-	if len(e.buf) != 0 {
+		var err error
+		e.buf, err = e.e.Encode(e.buf[:0], frame)
+		if err != nil {
+			return err
+		}
 		if err := e.w.WriteSample(e.buf); err != nil {
 			return err
 		}

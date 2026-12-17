@@ -189,6 +189,7 @@ func OfferMediaWith(s *media.CodecSet, rtpListenerPort int, encrypted Encryption
 
 	attrs = append(attrs, []sdp.Attribute{
 		{Key: "ptime", Value: "20"},
+		{Key: "maxptime", Value: "20"},
 		{Key: "sendrecv"},
 	}...)
 
@@ -254,6 +255,7 @@ func AnswerMedia(rtpListenerPort int, audio *AudioConfig, crypt *srtp.Profile) *
 	}
 	attrs = append(attrs, []sdp.Attribute{
 		{Key: "ptime", Value: "20"},
+		{Key: "maxptime", Value: "20"},
 		{Key: "sendrecv"},
 	}...)
 	return &sdp.MediaDescription{
