@@ -37,18 +37,24 @@ func TestResampleWriterKeepsAllInput(t *testing.T) {
 	const writes = 200
 	for _, c := range cases {
 		for _, ch := range []int{1, 2} {
-			for _, predictable := range []bool{false, true} {
-				t.Run(fmt.Sprintf("%d-%d/chunk=%d/channels=%d/predictable=%v", c.srcRate, c.dstRate, c.chunkFrames, ch, predictable), func(t *testing.T) {
+			for _, rs := range resamplers {
+				t.Run(fmt.Sprintf("%d-%d/chunk=%d/channels=%d/resampler=%v", c.srcRate, c.dstRate, c.chunkFrames, ch, rs), func(t *testing.T) {
 					src := make(media.PCM16Sample, writes*c.chunkFrames*ch)
 					var out media.PCM16Sample
 					w := media.ResampleWriter(media.NewPCM16BufferWriter(&out, c.dstRate), c.srcRate,
-						media.WithResampleChannels(ch), media.WithPredictableResample(predictable))
+						media.WithResampleChannels(ch), media.WithResampler(rs))
 					for chunk := range slices.Chunk(src, c.chunkFrames*ch) {
 						require.NoError(t, w.WriteSample(chunk))
 					}
 					require.NoError(t, w.Close())
 					want := len(src) / ch * c.dstRate / c.srcRate
-					require.InDelta(t, want, len(out)/ch, 2, "output frames")
+					require.GreaterOrEqual(t, len(out)/ch, want-2, "output frames")
+					// speex pushes out its filter delay on Close as one more chunk.
+					tail := 0
+					if rs == media.ResamplerSpeex {
+						tail = c.chunkFrames*c.dstRate/c.srcRate + 1
+					}
+					require.LessOrEqual(t, len(out)/ch, want+2+tail, "output frames")
 				})
 			}
 		}
@@ -59,10 +65,10 @@ func TestResampleWriterKeepsAllInput(t *testing.T) {
 func TestResampleWriterKeepsUp(t *testing.T) {
 	const srcRate, dstRate, writeFrames, writes = 11025, 8000, 221, 2000
 	dstFrame := writeFrames * dstRate / srcRate
-	for _, predictable := range []bool{false, true} {
-		t.Run(fmt.Sprintf("predictable=%v", predictable), func(t *testing.T) {
+	for _, rs := range resamplers {
+		t.Run(fmt.Sprintf("resampler=%v", rs), func(t *testing.T) {
 			var out media.PCM16Sample
-			w := media.ResampleWriter(media.NewPCM16BufferWriter(&out, dstRate), srcRate, media.WithPredictableResample(predictable))
+			w := media.ResampleWriter(media.NewPCM16BufferWriter(&out, dstRate), srcRate, media.WithResampler(rs))
 			warmupLag := 0
 			for i := range writes {
 				require.NoError(t, w.WriteSample(make(media.PCM16Sample, writeFrames)))
@@ -88,11 +94,11 @@ func TestResampleWriterChunksMatchWrites(t *testing.T) {
 	}
 	const writes = 100
 	for _, c := range cases {
-		for _, predictable := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%d-%d/predictable=%v", c.srcRate, c.dstRate, predictable), func(t *testing.T) {
+		for _, rs := range resamplers {
+			t.Run(fmt.Sprintf("%d-%d/resampler=%v", c.srcRate, c.dstRate, rs), func(t *testing.T) {
 				var chunks []media.PCM16Sample
 				w := media.ResampleWriter(media.NewPCM16FrameWriter(&chunks, c.dstRate), c.srcRate,
-					media.WithPredictableResample(predictable))
+					media.WithResampler(rs))
 				for range writes {
 					require.NoError(t, w.WriteSample(make(media.PCM16Sample, c.writeFrames)))
 				}
@@ -125,19 +131,20 @@ func TestResampleWriterChunksMirrorWrites(t *testing.T) {
 		},
 		{
 			// The short write adds under one sample. It joins the last chunk if soxr still holds it at Close,
-			// but beep runs a sample ahead and has already flushed it.
+			// but beep runs a sample ahead and has already flushed it, and speex carries it into its Close tail.
 			name:   "short write mid-stream",
 			writes: slices.Concat(repeat(25, frame), []int{5}, repeat(25, frame)),
 			chunks: [][]int{
 				append(repeat(49, dstFrame), dstFrame+1),
 				append(repeat(50, dstFrame), 1),
+				repeat(50, dstFrame),
 			},
 		},
 	}
 	for _, c := range cases {
-		for _, predictable := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/predictable=%v", c.name, predictable), func(t *testing.T) {
-				require.Contains(t, c.chunks, chunkSizes(t, srcRate, dstRate, c.writes, 1, predictable))
+		for _, rs := range resamplers {
+			t.Run(fmt.Sprintf("%s/resampler=%v", c.name, rs), func(t *testing.T) {
+				require.Contains(t, c.chunks, chunkSizes(t, srcRate, dstRate, c.writes, 1, rs))
 			})
 		}
 	}
@@ -147,9 +154,9 @@ func TestResampleWriterChunksMirrorWrites(t *testing.T) {
 	for i := range stereoWrites {
 		stereoWrites[i] = 2*frame + 1 - 2*(i%2)
 	}
-	for _, predictable := range []bool{false, true} {
-		t.Run(fmt.Sprintf("stereo writes ending mid-frame/predictable=%v", predictable), func(t *testing.T) {
-			require.Equal(t, repeat(50, 2*dstFrame), chunkSizes(t, srcRate, dstRate, stereoWrites, 2, predictable))
+	for _, rs := range resamplers {
+		t.Run(fmt.Sprintf("stereo writes ending mid-frame/resampler=%v", rs), func(t *testing.T) {
+			require.Equal(t, repeat(50, 2*dstFrame), chunkSizes(t, srcRate, dstRate, stereoWrites, 2, rs))
 		})
 	}
 
@@ -159,9 +166,9 @@ func TestResampleWriterChunksMirrorWrites(t *testing.T) {
 	for i := range sizes {
 		sizes[i] = 221 - i%2
 	}
-	for _, predictable := range []bool{false, true} {
-		t.Run(fmt.Sprintf("fractional output sizes/predictable=%v", predictable), func(t *testing.T) {
-			chunks := chunkSizes(t, oddRate, dstRate, sizes, 1, predictable)
+	for _, rs := range resamplers {
+		t.Run(fmt.Sprintf("fractional output sizes/resampler=%v", rs), func(t *testing.T) {
+			chunks := chunkSizes(t, oddRate, dstRate, sizes, 1, rs)
 			require.Len(t, chunks, oddWrites)
 			total := 0
 			for i, n := range chunks {
@@ -173,15 +180,20 @@ func TestResampleWriterChunksMirrorWrites(t *testing.T) {
 	}
 }
 
-func chunkSizes(t *testing.T, srcRate, dstRate int, writes []int, ch int, predictable bool) []int {
+func chunkSizes(t *testing.T, srcRate, dstRate int, writes []int, ch int, rs media.Resampler) []int {
 	t.Helper()
 	var chunks []media.PCM16Sample
 	w := media.ResampleWriter(media.NewPCM16FrameWriter(&chunks, dstRate), srcRate,
-		media.WithResampleChannels(ch), media.WithPredictableResample(predictable))
+		media.WithResampleChannels(ch), media.WithResampler(rs))
 	for _, n := range writes {
 		require.NoError(t, w.WriteSample(make(media.PCM16Sample, n)))
 	}
 	require.NoError(t, w.Close())
+	if rs == media.ResamplerSpeex {
+		n := len(chunks)
+		require.Equal(t, len(chunks[n-2]), len(chunks[n-1]), "the close tail is not a whole chunk")
+		chunks = chunks[:n-1]
+	}
 	sizes := make([]int, len(chunks))
 	for i, c := range chunks {
 		sizes[i] = len(c)
@@ -200,10 +212,10 @@ func (c *closeCounter) Close() error {
 }
 
 func TestResampleWriterRejectsUseAfterClose(t *testing.T) {
-	for _, predictable := range []bool{false, true} {
-		t.Run(fmt.Sprintf("predictable=%v", predictable), func(t *testing.T) {
+	for _, rs := range resamplers {
+		t.Run(fmt.Sprintf("resampler=%v", rs), func(t *testing.T) {
 			down := &closeCounter{PCM16Writer: media.NewPCM16BufferWriter(new(media.PCM16Sample), 16000)}
-			w := media.ResampleWriter(down, 48000, media.WithPredictableResample(predictable))
+			w := media.ResampleWriter(down, 48000, media.WithResampler(rs))
 			require.NoError(t, w.Close())
 			require.ErrorContains(t, w.WriteSample(make(media.PCM16Sample, 960)), "closed")
 			require.ErrorContains(t, w.WriteSample(nil), "closed")
@@ -216,11 +228,11 @@ func TestResampleWriterRejectsUseAfterClose(t *testing.T) {
 func TestResampleBufferNonIntegerRatio(t *testing.T) {
 	const srcRate, dstRate = 44100, 48000
 	for _, ch := range []int{1, 2} {
-		for _, predictable := range []bool{false, true} {
-			t.Run(fmt.Sprintf("channels=%d/predictable=%v", ch, predictable), func(t *testing.T) {
+		for _, rs := range resamplers {
+			t.Run(fmt.Sprintf("channels=%d/resampler=%v", ch, rs), func(t *testing.T) {
 				src := make(media.PCM16Sample, srcRate*ch)
 				out := media.Resample(nil, dstRate, src, srcRate,
-					media.WithResampleChannels(ch), media.WithPredictableResample(predictable))
+					media.WithResampleChannels(ch), media.WithResampler(rs))
 				require.InDelta(t, dstRate, len(out)/ch, dstRate/100, "output frames")
 			})
 		}
@@ -233,7 +245,7 @@ func TestResampleBeepWriterMatchesBuffer(t *testing.T) {
 		for _, rates := range [][2]int{{16000, 48000}, {48000, 16000}} {
 			srcRate, dstRate := rates[0], rates[1]
 			t.Run(fmt.Sprintf("channels=%d/%d-%d", ch, srcRate, dstRate), func(t *testing.T) {
-				opts := []media.ResampleOption{media.WithResampleChannels(ch), media.WithPredictableResample(true)}
+				opts := []media.ResampleOption{media.WithResampleChannels(ch), media.WithResampler(media.ResamplerBeep)}
 				src := make(media.PCM16Sample, 0, srcRate*ch)
 				for i := range srcRate {
 					for c := range ch {
@@ -283,7 +295,7 @@ func TestResampleBeepClipsOvershoot(t *testing.T) {
 				}
 			}
 			edges := srcRate/halfPeriod - 1
-			out := media.Resample(nil, dstRate, src, srcRate, media.WithResampleChannels(ch), media.WithPredictableResample(true))
+			out := media.Resample(nil, dstRate, src, srcRate, media.WithResampleChannels(ch), media.WithResampler(media.ResamplerBeep))
 			for c := range ch {
 				flips := 0
 				for i := c + ch; i < len(out); i += ch {
@@ -298,11 +310,11 @@ func TestResampleBeepClipsOvershoot(t *testing.T) {
 }
 
 func TestResampleWriterCloseReportsPartialFrame(t *testing.T) {
-	for _, predictable := range []bool{false, true} {
-		t.Run(fmt.Sprintf("predictable=%v", predictable), func(t *testing.T) {
+	for _, rs := range resamplers {
+		t.Run(fmt.Sprintf("resampler=%v", rs), func(t *testing.T) {
 			var out media.PCM16Sample
 			w := media.ResampleWriter(media.NewPCM16BufferWriter(&out, 16000), 48000,
-				media.WithResampleChannels(2), media.WithPredictableResample(predictable))
+				media.WithResampleChannels(2), media.WithResampler(rs))
 			require.NoError(t, w.WriteSample(make(media.PCM16Sample, 2*960+1)))
 			require.Error(t, w.Close(), "a trailing half frame was dropped silently")
 		})

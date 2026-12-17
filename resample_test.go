@@ -154,6 +154,8 @@ func TestResample(t *testing.T) {
 
 }
 
+var resamplers = []media.Resampler{media.ResamplerSoxr, media.ResamplerSpeex, media.ResamplerBeep}
+
 const (
 	leftTone  = 440.0
 	rightTone = 660.0
@@ -167,8 +169,8 @@ func TestResampleStereoKeepsChannels(t *testing.T) {
 		srcRate, dstRate := rates[0], rates[1]
 		frameLen := srcRate / media.DefFramesPerSec
 		src := stereoTone(srcRate, frames*frameLen)
-		for _, predictable := range []bool{false, true} {
-			opts := []media.ResampleOption{media.WithResampleChannels(2), media.WithPredictableResample(predictable)}
+		for _, rs := range resamplers {
+			opts := []media.ResampleOption{media.WithResampleChannels(2), media.WithResampler(rs)}
 			run := map[string]func(t *testing.T) media.PCM16Sample{
 				"writer": func(t *testing.T) media.PCM16Sample {
 					var out media.PCM16Sample
@@ -184,7 +186,7 @@ func TestResampleStereoKeepsChannels(t *testing.T) {
 				},
 			}
 			for api, resample := range run {
-				t.Run(fmt.Sprintf("%d-%d/predictable=%v/%s", srcRate, dstRate, predictable, api), func(t *testing.T) {
+				t.Run(fmt.Sprintf("%d-%d/resampler=%v/%s", srcRate, dstRate, rs, api), func(t *testing.T) {
 					requireChannelsKept(t, resample(t), dstRate)
 				})
 			}
@@ -212,9 +214,9 @@ func TestResampleStereoPartialFrame(t *testing.T) {
 		oddChunk = srcRate/media.DefFramesPerSec + 1
 	)
 	src := stereoTone(srcRate, srcRate)
-	for _, predictable := range []bool{false, true} {
-		opts := []media.ResampleOption{media.WithResampleChannels(2), media.WithPredictableResample(predictable)}
-		t.Run(fmt.Sprintf("predictable=%v/buffer", predictable), func(t *testing.T) {
+	for _, rs := range resamplers {
+		opts := []media.ResampleOption{media.WithResampleChannels(2), media.WithResampler(rs)}
+		t.Run(fmt.Sprintf("resampler=%v/buffer", rs), func(t *testing.T) {
 			for _, n := range []int{1, 3} {
 				var out media.PCM16Sample
 				requireReturns(t, func() { out = media.Resample(nil, dstRate, make(media.PCM16Sample, n), srcRate, opts...) })
@@ -224,7 +226,7 @@ func TestResampleStereoPartialFrame(t *testing.T) {
 			requireReturns(t, func() { out = media.Resample(nil, dstRate, src[:len(src)-1], srcRate, opts...) })
 			requireChannelsKept(t, out, dstRate)
 		})
-		t.Run(fmt.Sprintf("predictable=%v/writer", predictable), func(t *testing.T) {
+		t.Run(fmt.Sprintf("resampler=%v/writer", rs), func(t *testing.T) {
 			var (
 				out media.PCM16Sample
 				err error
@@ -249,7 +251,7 @@ func TestResampleBeepShortWrites(t *testing.T) {
 		for _, rates := range [][2]int{{48000, 16000}, {16000, 48000}} {
 			srcRate, dstRate := rates[0], rates[1]
 			t.Run(fmt.Sprintf("channels=%d/%d-%d", ch, srcRate, dstRate), func(t *testing.T) {
-				opts := []media.ResampleOption{media.WithResampleChannels(ch), media.WithPredictableResample(true)}
+				opts := []media.ResampleOption{media.WithResampleChannels(ch), media.WithResampler(media.ResamplerBeep)}
 				var out media.PCM16Sample
 				w := media.ResampleWriter(media.NewPCM16BufferWriter(&out, dstRate), srcRate, opts...)
 				require.NoError(t, w.WriteSample(make(media.PCM16Sample, ch)))
@@ -264,11 +266,11 @@ func TestResampleStereoChunksHoldWholeFrames(t *testing.T) {
 	// An odd 441 frames at 2:1 leaves a fractional output frame on every write.
 	const srcRate, dstRate, frames = 16000, 8000, 441
 	src := stereoTone(srcRate, 20*frames)
-	for _, predictable := range []bool{false, true} {
-		t.Run(fmt.Sprintf("predictable=%v", predictable), func(t *testing.T) {
+	for _, rs := range resamplers {
+		t.Run(fmt.Sprintf("resampler=%v", rs), func(t *testing.T) {
 			var chunks []media.PCM16Sample
 			w := media.ResampleWriter(media.NewPCM16FrameWriter(&chunks, dstRate), srcRate,
-				media.WithResampleChannels(2), media.WithPredictableResample(predictable))
+				media.WithResampleChannels(2), media.WithResampler(rs))
 			for chunk := range slices.Chunk(src, 2*frames) {
 				require.NoError(t, w.WriteSample(chunk))
 			}
@@ -283,11 +285,11 @@ func TestResampleStereoChunksHoldWholeFrames(t *testing.T) {
 
 // Two frames at 3:1 resample to zero output frames, which takes soxr's fallback output size.
 func TestResampleStereoTinyWrite(t *testing.T) {
-	for _, predictable := range []bool{false, true} {
-		t.Run(fmt.Sprintf("predictable=%v", predictable), func(t *testing.T) {
+	for _, rs := range resamplers {
+		t.Run(fmt.Sprintf("resampler=%v", rs), func(t *testing.T) {
 			var out media.PCM16Sample
 			w := media.ResampleWriter(media.NewPCM16BufferWriter(&out, 16000), 48000,
-				media.WithResampleChannels(2), media.WithPredictableResample(predictable))
+				media.WithResampleChannels(2), media.WithResampler(rs))
 			var writeErr, closeErr error
 			requireReturns(t, func() {
 				writeErr = w.WriteSample(make(media.PCM16Sample, 4))

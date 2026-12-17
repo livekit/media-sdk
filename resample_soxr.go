@@ -33,8 +33,8 @@ import (
 	"unsafe"
 )
 
-func resampleBuffer(dst PCM16Sample, dstSampleRate int, src PCM16Sample, srcSampleRate int, opts *resampleOptions) PCM16Sample {
-	w := newResampleWriter(NewPCM16BufferWriter(&dst, dstSampleRate), srcSampleRate, opts)
+func resampleBufferSoxr(dst PCM16Sample, dstSampleRate int, src PCM16Sample, srcSampleRate int, opts *resampleOptions) PCM16Sample {
+	w := newResampleWriterSoxr(NewPCM16BufferWriter(&dst, dstSampleRate), srcSampleRate, opts)
 	err := w.WriteSample(src)
 	_ = w.Close()
 	if err != nil {
@@ -43,10 +43,10 @@ func resampleBuffer(dst PCM16Sample, dstSampleRate int, src PCM16Sample, srcSamp
 	return dst
 }
 
-func newResampleWriter(w WriteCloser[PCM16Sample], sampleRate int, opts *resampleOptions) WriteCloser[PCM16Sample] {
+func newResampleWriterSoxr(w WriteCloser[PCM16Sample], sampleRate int, opts *resampleOptions) WriteCloser[PCM16Sample] {
 	srcRate := sampleRate
 	dstRate := w.SampleRate()
-	r := &resampleWriter{
+	r := &resampleWriterSoxr{
 		w:       w,
 		srcRate: srcRate,
 		dstRate: dstRate,
@@ -61,7 +61,7 @@ func newResampleWriter(w WriteCloser[PCM16Sample], sampleRate int, opts *resampl
 	return r
 }
 
-type resampleWriter struct {
+type resampleWriterSoxr struct {
 	mu      sync.Mutex
 	w       WriteCloser[PCM16Sample]
 	r       *soxrResampler
@@ -72,15 +72,15 @@ type resampleWriter struct {
 	partial PCM16Sample
 }
 
-func (w *resampleWriter) String() string {
+func (w *resampleWriterSoxr) String() string {
 	return fmt.Sprintf("Resample(%d->%d) -> %s", w.srcRate, w.dstRate, w.w.String())
 }
 
-func (w *resampleWriter) SampleRate() int {
+func (w *resampleWriterSoxr) SampleRate() int {
 	return w.srcRate
 }
 
-func (w *resampleWriter) Close() error {
+func (w *resampleWriterSoxr) Close() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.r.done.Load() {
@@ -92,7 +92,7 @@ func (w *resampleWriter) Close() error {
 	return errors.Join(err, w.out.drain(w.w), partialFrameErr(len(w.partial)), w.w.Close())
 }
 
-func (w *resampleWriter) WriteSample(data PCM16Sample) error {
+func (w *resampleWriterSoxr) WriteSample(data PCM16Sample) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.r.done.Load() {
