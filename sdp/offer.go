@@ -15,6 +15,7 @@
 package sdp
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
@@ -280,11 +281,21 @@ type Options struct {
 }
 
 // ParseOrigin returns the origin (the o= line) of a session description. It
-// does not parse the media lines.
+// does not parse the media lines, so a media type that Parse does not
+// accept is not an error.
 func ParseOrigin(data []byte) (sdp.Origin, error) {
+	// The session part ends at the first m= line.
+	if bytes.HasPrefix(data, []byte("m=")) {
+		data = nil
+	} else if i := bytes.Index(data, []byte("\nm=")); i >= 0 {
+		data = data[:i+1]
+	}
 	var desc sdp.SessionDescription
 	if err := desc.Unmarshal(data); err != nil {
 		return sdp.Origin{}, err
+	}
+	if desc.Origin == (sdp.Origin{}) {
+		return sdp.Origin{}, errors.New("sdp: no origin")
 	}
 	return desc.Origin, nil
 }

@@ -1471,8 +1471,17 @@ func TestWithPreviousOrigin(t *testing.T) {
 	require.Equal(t, uint64(4242), prev.SessionID)
 	require.Equal(t, uint64(4250), prev.SessionVersion)
 
-	_, err = ParseOrigin([]byte("not sdp"))
-	require.Error(t, err)
+	// A description without an origin is an error.
+	for _, bad := range []string{"not sdp", "", "v=0\r\n", "m=audio 10000 RTP/AVP 0\r\n"} {
+		_, err = ParseOrigin([]byte(bad))
+		require.Error(t, err, "%q", bad)
+	}
+
+	// The media lines are not parsed: a media type that Parse rejects is accepted.
+	fax := []byte("v=0\r\no=- 4242 4250 IN IP4 198.51.100.7\r\ns=LiveKit\r\nc=IN IP4 198.51.100.7\r\nt=0 0\r\nm=image 6056 UDP/TLS/UDPTL t38\r\n")
+	got, err := ParseOrigin(fax)
+	require.NoError(t, err)
+	require.Equal(t, prev, got)
 
 	want := prev
 	want.SessionVersion = 4251
