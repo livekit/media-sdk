@@ -18,6 +18,8 @@ import (
 	"bufio"
 	"fmt"
 	"io"
+
+	"github.com/pion/rtp"
 )
 
 type BytesFrame interface {
@@ -33,18 +35,6 @@ type BytesWriter interface {
 	String() string
 	WriteRaw(frame []byte) error
 	Close() error
-}
-
-// TimestampBytesWriter is optionally implemented by a BytesWriter that uses the RTP timestamp of each frame.
-// The frame is only valid during the call.
-type TimestampBytesWriter interface {
-	WriteRawAt(frame []byte, ts uint32) error
-}
-
-// TimestampWriter is optionally implemented by a WriteCloser that uses the RTP timestamp of each sample.
-// The sample is only valid during the call.
-type TimestampWriter[S any] interface {
-	WriteSampleAt(sample S, ts uint32) error
 }
 
 // NewBytesWriter creates a BytesWriter that writes to a standard io.WriteCloser.
@@ -129,13 +119,19 @@ func (w *byteEncoder[T]) Close() error {
 //
 // Note that directly reading from a file is not possible in this case, as the frame boundaries are unknown.
 func DecodeBytes[S BytesFrame](w WriteCloser[S]) BytesWriter {
-	at, _ := w.(TimestampWriter[S])
-	return &byteDecoder[S]{w: w, at: at}
+	h, _ := w.(rtpHandler)
+	return &byteDecoder[S]{w: w, h: h}
+}
+
+// rtpHandler matches rtp.Handler, which this package cannot import. A decoder implementing it
+// gets each RTP payload with its header in place of WriteSample.
+type rtpHandler interface {
+	HandleRTP(h *rtp.Header, payload []byte) error
 }
 
 type byteDecoder[S BytesFrame] struct {
-	w  WriteCloser[S]
-	at TimestampWriter[S] // nil if w does not use timestamps
+	w WriteCloser[S]
+	h rtpHandler // nil if w does not handle RTP
 }
 
 func (w *byteDecoder[S]) String() string {
@@ -150,11 +146,11 @@ func (w *byteDecoder[S]) WriteRaw(sample []byte) error {
 	return w.w.WriteSample(S(sample))
 }
 
-func (w *byteDecoder[S]) WriteRawAt(sample []byte, ts uint32) error {
-	if w.at == nil {
-		return w.w.WriteSample(S(sample))
+func (w *byteDecoder[S]) HandleRTP(h *rtp.Header, payload []byte) error {
+	if w.h == nil {
+		return w.w.WriteSample(S(payload))
 	}
-	return w.at.WriteSampleAt(S(sample), ts)
+	return w.h.HandleRTP(h, payload)
 }
 
 func (w *byteDecoder[T]) Close() error {

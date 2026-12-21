@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	"github.com/livekit/amrwb-cgo"
+	"github.com/pion/rtp"
 
 	"github.com/livekit/media-sdk"
 )
@@ -261,10 +262,10 @@ func (d *Decoder) WriteSample(in Sample) error {
 	return err
 }
 
-// WriteSampleAt decodes one RTP payload with its RTP timestamp, the timestamp of its first frame.
+// HandleRTP decodes one RTP payload. The header's timestamp is that of the payload's first frame.
 // Frames at or before the last decoded one are skipped: they are redundant copies (RFC 4867 4.4)
 // or late packets whose time has already been played.
-func (d *Decoder) WriteSampleAt(in Sample, ts uint32) error {
+func (d *Decoder) HandleRTP(h *rtp.Header, in []byte) error {
 	// A frame further back than this is a timestamp reset, not a repeat. Redundancy covers a few frames.
 	const resetTicks = SampleRate // 1s
 	if len(in) == 0 {
@@ -276,7 +277,7 @@ func (d *Decoder) WriteSampleAt(in Sample, ts uint32) error {
 	d.buf = d.buf[:0]
 	var err error
 	for i := range d.pkt.Frames {
-		fts := ts + uint32(i*amrwb.PCMFrameSize)
+		fts := h.Timestamp + uint32(i*amrwb.PCMFrameSize)
 		if back := int32(d.lastTS - fts); d.started && back >= 0 && back < resetTicks {
 			continue
 		}

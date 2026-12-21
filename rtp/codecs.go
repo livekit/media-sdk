@@ -39,14 +39,16 @@ func CodecByPayloadType(typ byte) media.CodecType {
 	return codecByType[typ]
 }
 
+// HandlePayload passes each RTP payload to w. If w also implements Handler, it gets the header too,
+// in place of WriteRaw.
 func HandlePayload(w media.BytesWriter, typ byte) HandlerCloser {
-	at, _ := w.(media.TimestampBytesWriter)
-	return &rawHandler{w: w, at: at, typ: typ}
+	h, _ := w.(Handler)
+	return &rawHandler{w: w, h: h, typ: typ}
 }
 
 type rawHandler struct {
 	w   media.BytesWriter
-	at  media.TimestampBytesWriter // nil if w does not use timestamps
+	h   Handler // nil if w does not handle RTP
 	typ byte
 }
 
@@ -59,8 +61,8 @@ func (d *rawHandler) Close() {
 }
 
 func (d *rawHandler) HandleRTP(h *rtp.Header, payload []byte) error {
-	if d.at != nil {
-		return d.at.WriteRawAt(payload, h.Timestamp)
+	if d.h != nil {
+		return d.h.HandleRTP(h, payload)
 	}
 	return d.w.WriteRaw(payload)
 }
