@@ -15,6 +15,7 @@ import (
 	"github.com/livekit/media-sdk"
 	"github.com/livekit/media-sdk/res"
 	"github.com/livekit/media-sdk/res/testdata"
+	"github.com/livekit/media-sdk/rtp"
 )
 
 const rate = 16000
@@ -37,51 +38,21 @@ func TestAMRWB(t *testing.T) {
 	const selFrame = 41
 
 	pcmHash := [9][]string{
-		0: {
-			"3e1459dd8f153700478c28574d503c089af19057", // mac
-			"3127946be110e6ebc8d64ed18a3334415a61ac4a", // linux
-		},
-		1: {
-			"4d3e177ac9e6b71e0f74443aa137ffc4e4de15f9", // mac
-			"3d0f014fcdf88ad8e5e5ff7617470442db6d661c", // linux
-		},
-		2: {
-			"6565057924a517608b265b7dc4d1cdc1363c82a8", // mac
-			"9bb552a97849e1fd572d1df657ab0bb9998013e2", // linux
-		},
-		3: {
-			"47523e7b0defa53a6e631982e06bbbdf221c4ec6", // mac
-			"98d374a1c27b7d2a682df7d2c5b12abd330105f9", // linux
-		},
-		4: {
-			"1a8c286d32abc7695c34da729bcc6681407153d5", // mac
-			"ad82c55e9a5df28c7bf254c136a2d1bcc575ba87", // linux
-		},
-		5: {
-			"64172da7990f652ae993f70b2bcdb26753e16bfa", // mac
-			"8d7543be36a002b9de5fa035d5667545defd7bc0", // linux
-		},
-		6: {
-			"6880cd543b5d707b69fc73a46d23c1cd1ad8134e", // mac
-			"37692d0cff60b592f99b85bbb883469696785035", // linux
-		},
-		7: {
-			"251335ded3c16b58aaac409908e7dee0ff458333", // mac
-			"c67f2fbb32b3d9825a211cbc91ed39d88fc8dba4", // linux
-		},
-		8: {
-			"2315d3ac38e9b4523bd380c3719d1d8477c5fd00", // mac
-			"06f13780fe3b87a68c78ebe2e7f5d51c31adfc50", // linux
-		},
+		0: {"fe38718f5e8217999902cf6c54e1f519aa3c6200"},
+		1: {"7c7e99ee9f82e57b08d2c02e713336126b20f3a3"},
+		2: {"64840056d2eefb08b466afedbe87e14066e7f6a3"},
+		3: {"c0a92f60c955185cd1e07d680fae8ad857d77955"},
+		4: {"3f387aae08d5ec736c9e838f38ff73d16baf55ba"},
+		5: {"5ec10857b0316aa6d74d353934c39b7e0b301043"},
+		6: {"aaaf0973448ad42ff300fc20d18a7ec8ab8ec3c2"},
+		7: {"f9dcd05131aa118a64ae458a543a13a5306bb765"},
+		8: {"28187772484defcf8bda41e347d8ee1a11f390ff"},
 	}
 
 	t.Run("storage", func(t *testing.T) {
 		const format = Storage
 		hashes := [9][]string{
-			0: {
-				"0236b84c931bcf121da1a0587420d30d1aac0301", // mac
-				"d9151ae183596869c845bb2e3bbfc6f05a7138ba", // linux
-			},
+			0: {"a5199c9bf5fbef1fc56ffbf6c4e13a5a00ae15fb"},
 			1: {
 				"dabd16afd6fcacefc26d221e3fa06a2bc6644076", // mac
 				"cdb173454b66f61bf3e783285d10d598f5686824", // linux
@@ -143,10 +114,7 @@ func TestAMRWB(t *testing.T) {
 	t.Run("rtp", func(t *testing.T) {
 		const format = RTPBandwidthEfficient
 		hashes := [9][]string{
-			0: {
-				"a8e453a08c894e2c3d0f7bf62142d6eb63bfe5c8", // mac
-				"c202d8b71545a3886991712857e82948efbb8037", // linux
-			},
+			0: {"97806c07f67c6dc9559c7493f84b20ddd142eae2"},
 			1: {
 				"270a13237d862e9e20e725a0a9484edddc3b4f00", // mac
 				"a4819af7e4a41ffd916671e632db55e85151995b", // linux
@@ -363,5 +331,160 @@ func ffmpegPCMFileToOGG(t testing.TB, name string) {
 	).Run()
 	if err != nil {
 		t.Error(err)
+	}
+}
+
+// More than one frame per write goes out as one single-frame payload per frame:
+// concatenated single-frame RTP payloads are not a valid multi-frame payload.
+func TestEncodeOnePayloadPerFrame(t *testing.T) {
+	for _, format := range []Format{RTPBandwidthEfficient, RTPOctetAligned} {
+		var blocks []Sample
+		enc := EncodeWith(media.NewFrameWriter(&blocks, rate), format, amrwb.Mode12Kb)
+		defer enc.Close()
+		if err := enc.WriteSample(make(media.PCM16Sample, 3*amrwb.PCMFrameSize)); err != nil {
+			t.Fatal(err)
+		}
+		if len(blocks) != 3 {
+			t.Fatalf("format %d: got %d payloads, want 3", format, len(blocks))
+		}
+		for i, b := range blocks {
+			var p amrwb.Packet
+			if err := p.Unmarshal(format, b); err != nil {
+				t.Fatalf("format %d: payload %d: %v", format, i, err)
+			}
+			if len(p.Frames) != 1 {
+				t.Errorf("format %d: payload %d has %d frames", format, i, len(p.Frames))
+			}
+			// We never request a mode, peers may switch to any CMR they receive.
+			if p.CMR != amrwb.CMRNoRequest {
+				t.Errorf("format %d: payload %d has CMR %d", format, i, p.CMR)
+			}
+		}
+	}
+}
+
+// A payload with several frames, as pjmedia sends for ptime > 20, decodes to all of them.
+func TestDecodeMultiFramePayload(t *testing.T) {
+	for _, format := range []Format{RTPBandwidthEfficient, RTPOctetAligned} {
+		var blocks []Sample
+		enc := EncodeWith(media.NewFrameWriter(&blocks, rate), format, amrwb.Mode12Kb)
+		defer enc.Close()
+		if err := enc.WriteSample(make(media.PCM16Sample, 3*amrwb.PCMFrameSize)); err != nil {
+			t.Fatal(err)
+		}
+		p := amrwb.Packet{CMR: amrwb.CMRNoRequest}
+		for _, b := range blocks {
+			var one amrwb.Packet
+			if err := one.Unmarshal(format, b); err != nil {
+				t.Fatal(err)
+			}
+			p.Frames = append(p.Frames, one.Frames...)
+		}
+		payload, err := p.Append(nil, format)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// An empty payload, such as a padding-only RTP packet, decodes to nothing.
+		out := decodeAMR(t, format, []Sample{nil, payload})
+		var n int
+		for _, s := range out {
+			n += len(s)
+		}
+		if n != 3*amrwb.PCMFrameSize {
+			t.Errorf("format %d: decoded %d samples, want %d", format, n, 3*amrwb.PCMFrameSize)
+		}
+	}
+}
+
+func TestWriteAfterClose(t *testing.T) {
+	var blocks []Sample
+	enc := EncodeWith(media.NewFrameWriter(&blocks, rate), RTPBandwidthEfficient, amrwb.Mode12Kb)
+	if err := enc.WriteSample(make(media.PCM16Sample, amrwb.PCMFrameSize)); err != nil {
+		t.Fatal(err)
+	}
+	enc.Close()
+	if err := enc.WriteSample(make(media.PCM16Sample, amrwb.PCMFrameSize)); err == nil {
+		t.Error("encoder: no error after Close")
+	}
+
+	var out []media.PCM16Sample
+	dec := Decode(media.NewPCM16FrameWriter(&out, rate), RTPBandwidthEfficient)
+	if err := dec.WriteSample(blocks[0]); err != nil {
+		t.Fatal(err)
+	}
+	dec.Close()
+	if err := dec.WriteSample(blocks[0]); err == nil {
+		t.Error("decoder: no error after Close")
+	}
+}
+
+// With RTP timestamps, frames at or before the last decoded one are skipped: redundant copies,
+// duplicates and late packets. A big step back is a timestamp reset and decodes normally.
+func TestDecodeSkipsRepeatedFrames(t *testing.T) {
+	const format = RTPBandwidthEfficient
+	var blocks []Sample
+	enc := EncodeWith(media.NewFrameWriter(&blocks, rate), format, amrwb.Mode12Kb)
+	defer enc.Close()
+	if err := enc.WriteSample(make(media.PCM16Sample, 3*amrwb.PCMFrameSize)); err != nil {
+		t.Fatal(err)
+	}
+	var frames []amrwb.Frame
+	for _, b := range blocks {
+		var p amrwb.Packet
+		if err := p.Unmarshal(format, b); err != nil {
+			t.Fatal(err)
+		}
+		frames = append(frames, p.Frames...)
+	}
+	// payload of n frames, built from the encoded ones.
+	payload := func(n int) []byte {
+		if n == 0 {
+			return nil // padding-only RTP packet
+		}
+		p := amrwb.Packet{CMR: amrwb.CMRNoRequest, Frames: frames[:n]}
+		b, err := p.Append(nil, format)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	const frame = amrwb.PCMFrameSize
+	type packet struct {
+		ts     uint32
+		frames int
+		want   int // frames decoded
+	}
+	for _, c := range []struct {
+		name    string
+		packets []packet
+	}{
+		{"steady", []packet{{0, 1, 1}, {frame, 1, 1}, {2 * frame, 1, 1}}},
+		// max-red: each packet repeats the previous frame ahead of the new one.
+		{"redundancy", []packet{{0, 1, 1}, {0, 2, 1}, {frame, 2, 1}, {2 * frame, 2, 1}}},
+		{"duplicate", []packet{{0, 1, 1}, {frame, 1, 1}, {frame, 1, 0}}},
+		{"late", []packet{{0, 1, 1}, {2 * frame, 1, 1}, {frame, 1, 0}, {3 * frame, 1, 1}}},
+		{"gap", []packet{{0, 1, 1}, {10 * frame, 1, 1}}},
+		{"empty", []packet{{0, 1, 1}, {frame, 0, 0}, {frame, 1, 1}}},
+		{"reset back", []packet{{100 * SampleRate, 1, 1}, {0, 1, 1}, {frame, 1, 1}}},
+		{"wraparound", []packet{{1<<32 - frame, 1, 1}, {0, 2, 2}}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var out []media.PCM16Sample
+			h := rtp.HandlePayload(media.DecodeBytes[Sample](Decode(media.NewPCM16FrameWriter(&out, rate), format)), 101)
+			defer h.Close()
+			for i, p := range c.packets {
+				before := len(out)
+				if err := h.HandleRTP(&rtp.Header{Timestamp: p.ts}, payload(p.frames)); err != nil {
+					t.Fatalf("packet %d: %v", i, err)
+				}
+				var got int
+				for _, s := range out[before:] {
+					got += len(s)
+				}
+				if got != p.want*frame {
+					t.Errorf("packet %d: decoded %d samples, want %d", i, got, p.want*frame)
+				}
+			}
+		})
 	}
 }

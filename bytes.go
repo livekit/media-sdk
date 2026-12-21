@@ -18,6 +18,8 @@ import (
 	"bufio"
 	"fmt"
 	"io"
+
+	"github.com/pion/rtp"
 )
 
 type BytesFrame interface {
@@ -117,11 +119,19 @@ func (w *byteEncoder[T]) Close() error {
 //
 // Note that directly reading from a file is not possible in this case, as the frame boundaries are unknown.
 func DecodeBytes[S BytesFrame](w WriteCloser[S]) BytesWriter {
-	return &byteDecoder[S]{w: w}
+	h, _ := w.(rtpHandler)
+	return &byteDecoder[S]{w: w, h: h}
+}
+
+// rtpHandler matches rtp.Handler, which this package cannot import. A decoder implementing it
+// gets each RTP payload with its header in place of WriteSample.
+type rtpHandler interface {
+	HandleRTP(h *rtp.Header, payload []byte) error
 }
 
 type byteDecoder[S BytesFrame] struct {
 	w WriteCloser[S]
+	h rtpHandler // nil if w does not handle RTP
 }
 
 func (w *byteDecoder[S]) String() string {
@@ -134,6 +144,13 @@ func (w *byteDecoder[S]) SampleRate() int {
 
 func (w *byteDecoder[S]) WriteRaw(sample []byte) error {
 	return w.w.WriteSample(S(sample))
+}
+
+func (w *byteDecoder[S]) HandleRTP(h *rtp.Header, payload []byte) error {
+	if w.h == nil {
+		return w.w.WriteSample(S(payload))
+	}
+	return w.h.HandleRTP(h, payload)
 }
 
 func (w *byteDecoder[T]) Close() error {

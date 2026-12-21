@@ -70,7 +70,7 @@ func TestSDPMediaOffer(t *testing.T) {
 		},
 		Attributes: []sdp.Attribute{
 			{Key: "rtpmap", Value: "101 AMR-WB/16000"},
-			{Key: "fmtp", Value: "101 octet-align=0;mode-set=8"},
+			{Key: "fmtp", Value: "101 octet-align=0;mode-set=8;max-red=0"},
 			{Key: "rtpmap", Value: "9 G722/8000"},
 			{Key: "rtpmap", Value: "0 PCMU/8000"},
 			{Key: "rtpmap", Value: "8 PCMA/8000"},
@@ -79,6 +79,7 @@ func TestSDPMediaOffer(t *testing.T) {
 			{Key: "rtpmap", Value: "103 telephone-event/16000"},
 			{Key: "fmtp", Value: "103 0-16"},
 			{Key: "ptime", Value: "20"},
+			{Key: "maxptime", Value: "20"},
 			{Key: "sendrecv"},
 		},
 	}, offer)
@@ -98,7 +99,7 @@ func TestSDPMediaOffer(t *testing.T) {
 		},
 		Attributes: []sdp.Attribute{
 			{Key: "rtpmap", Value: "101 AMR-WB/16000"},
-			{Key: "fmtp", Value: "101 octet-align=0;mode-set=8"},
+			{Key: "fmtp", Value: "101 octet-align=0;mode-set=8;max-red=0"},
 			{Key: "rtpmap", Value: "9 G722/8000"},
 			{Key: "rtpmap", Value: "0 PCMU/8000"},
 			{Key: "rtpmap", Value: "8 PCMA/8000"},
@@ -111,6 +112,7 @@ func TestSDPMediaOffer(t *testing.T) {
 			{Key: "crypto", Value: "3 AES_256_CM_HMAC_SHA1_80 inline:" + getInline(offer.Attributes[i+2].Value)},
 			{Key: "crypto", Value: "4 AES_256_CM_HMAC_SHA1_32 inline:" + getInline(offer.Attributes[i+3].Value)},
 			{Key: "ptime", Value: "20"},
+			{Key: "maxptime", Value: "20"},
 			{Key: "sendrecv"},
 		},
 	}, offer)
@@ -135,6 +137,7 @@ func TestSDPMediaOffer(t *testing.T) {
 			{Key: "rtpmap", Value: "101 telephone-event/8000"},
 			{Key: "fmtp", Value: "101 0-16"},
 			{Key: "ptime", Value: "20"},
+			{Key: "maxptime", Value: "20"},
 			{Key: "sendrecv"},
 		},
 	}, offer)
@@ -401,7 +404,7 @@ func TestSDPMediaAnswer(t *testing.T) {
 			exp: &AudioConfig{
 				// Pick AMR-WB, assume missing parameter matches ours.
 				CodecInfo: dynamicCodec(g, 101, amrwb.SDPNameOnly, 16000, media.CodecConfig{SampleRate: 16000, Params: media.CodecParams{
-					{Key: "octet-align", Val: "0"}, {Key: "mode-set", Val: "8"},
+					{Key: "octet-align", Val: "0"}, {Key: "mode-set", Val: "8"}, {Key: "max-red", Val: "0"},
 				}}),
 			},
 		},
@@ -421,7 +424,7 @@ func TestSDPMediaAnswer(t *testing.T) {
 			exp: &AudioConfig{
 				// Pick AMR-WB, assume missing parameter matches ours.
 				CodecInfo: dynamicCodec(g, 101, amrwb.SDPNameOnly, 16000, media.CodecConfig{SampleRate: 16000, Params: media.CodecParams{
-					{Key: "octet-align", Val: "0"}, {Key: "mode-set", Val: "8"},
+					{Key: "octet-align", Val: "0"}, {Key: "mode-set", Val: "8"}, {Key: "max-red", Val: "0"},
 				}}),
 				DTMF: dtmfCodec(g, 104, 16000, 0),
 			},
@@ -441,7 +444,7 @@ func TestSDPMediaAnswer(t *testing.T) {
 			exp: &AudioConfig{
 				// Pick AMR-WB, assume missing parameter matches ours.
 				CodecInfo: dynamicCodec(g, 101, amrwb.SDPNameOnly, 16000, media.CodecConfig{SampleRate: 16000, Params: media.CodecParams{
-					{Key: "octet-align", Val: "0"}, {Key: "mode-set", Val: "8"},
+					{Key: "octet-align", Val: "0"}, {Key: "mode-set", Val: "8"}, {Key: "max-red", Val: "0"},
 				}}),
 				DTMF: dtmfCodec(g, 103, 8000, 0),
 			},
@@ -461,7 +464,7 @@ func TestSDPMediaAnswer(t *testing.T) {
 			exp: &AudioConfig{
 				// Pick AMR-WB, encoding matches, answer with the local mode-change-capability.
 				CodecInfo: dynamicCodec(g, 101, amrwb.SDPNameOnly, 16000, media.CodecConfig{SampleRate: 16000, Params: media.CodecParams{
-					{Key: "octet-align", Val: "0"}, {Key: "mode-set", Val: "8"},
+					{Key: "octet-align", Val: "0"}, {Key: "mode-set", Val: "8"}, {Key: "max-red", Val: "0"},
 					{Key: "mode-change-capability", Val: "2"},
 				}}),
 			},
@@ -481,7 +484,7 @@ func TestSDPMediaAnswer(t *testing.T) {
 			exp: &AudioConfig{
 				// Pick AMR-WB in octet-aligned mode.
 				CodecInfo: dynamicCodec(g, 101, amrwb.SDPNameOnly, 16000, media.CodecConfig{SampleRate: 16000, Params: media.CodecParams{
-					{Key: "octet-align", Val: "1"}, {Key: "mode-set", Val: "8"},
+					{Key: "octet-align", Val: "1"}, {Key: "mode-set", Val: "8"}, {Key: "max-red", Val: "0"},
 					{Key: "mode-change-capability", Val: "2"},
 				}}),
 			},
@@ -518,7 +521,7 @@ func TestSDPMediaAnswer(t *testing.T) {
 			exp: &AudioConfig{
 				// Pick AMR-WB and the highest mode available.
 				CodecInfo: dynamicCodec(g, 101, amrwb.SDPNameOnly, 16000, media.CodecConfig{SampleRate: 16000, Params: media.CodecParams{
-					{Key: "octet-align", Val: "0"}, {Key: "mode-set", Val: "0,1,2"},
+					{Key: "octet-align", Val: "0"}, {Key: "mode-set", Val: "0,1,2"}, {Key: "max-red", Val: "0"},
 					{Key: "mode-change-capability", Val: "2"},
 				}}),
 			},
@@ -552,7 +555,7 @@ func TestSDPMediaAnswer(t *testing.T) {
 			},
 			Attributes: []sdp.Attribute{
 				{Key: "rtpmap", Value: "101 AMR-WB/16000"},
-				{Key: "fmtp", Value: "101 octet-align=0;mode-set=8"},
+				{Key: "fmtp", Value: "101 octet-align=0;mode-set=8;max-red=0"},
 				{Key: "rtpmap", Value: "9 G722/8000"},
 				{Key: "rtpmap", Value: "0 PCMU/8000"},
 				{Key: "rtpmap", Value: "8 PCMA/8000"},
@@ -561,6 +564,7 @@ func TestSDPMediaAnswer(t *testing.T) {
 				{Key: "rtpmap", Value: "103 telephone-event/16000"},
 				{Key: "fmtp", Value: "103 0-16"},
 				{Key: "ptime", Value: "20"},
+				{Key: "maxptime", Value: "20"},
 				{Key: "sendrecv"},
 			},
 		}, offer)
@@ -594,10 +598,11 @@ func TestSDPMediaAnswer(t *testing.T) {
 			},
 			Attributes: []sdp.Attribute{
 				{Key: "rtpmap", Value: "101 AMR-WB/16000"},
-				{Key: "fmtp", Value: "101 octet-align=0;mode-set=8"},
+				{Key: "fmtp", Value: "101 octet-align=0;mode-set=8;max-red=0"},
 				{Key: "rtpmap", Value: "103 telephone-event/16000"},
 				{Key: "fmtp", Value: "103 0-16"},
 				{Key: "ptime", Value: "20"},
+				{Key: "maxptime", Value: "20"},
 				{Key: "sendrecv"},
 			},
 		}, answer)
@@ -620,12 +625,13 @@ func TestSDPMediaAnswer(t *testing.T) {
 			},
 			Attributes: []sdp.Attribute{
 				{Key: "rtpmap", Value: "101 AMR-WB/16000"},
-				{Key: "fmtp", Value: "101 octet-align=0;mode-set=8"},
+				{Key: "fmtp", Value: "101 octet-align=0;mode-set=8;max-red=0"},
 				{Key: "rtpmap", Value: "102 telephone-event/8000"},
 				{Key: "fmtp", Value: "102 0-16"},
 				{Key: "rtpmap", Value: "103 telephone-event/16000"},
 				{Key: "fmtp", Value: "103 0-16"},
 				{Key: "ptime", Value: "20"},
+				{Key: "maxptime", Value: "20"},
 				{Key: "sendrecv"},
 			},
 		}, offer)
@@ -650,10 +656,11 @@ func TestSDPMediaAnswer(t *testing.T) {
 			},
 			Attributes: []sdp.Attribute{
 				{Key: "rtpmap", Value: "101 AMR-WB/16000"},
-				{Key: "fmtp", Value: "101 octet-align=0;mode-set=8"},
+				{Key: "fmtp", Value: "101 octet-align=0;mode-set=8;max-red=0"},
 				{Key: "rtpmap", Value: "102 telephone-event/16000"},
 				{Key: "fmtp", Value: "102 0-16"},
 				{Key: "ptime", Value: "20"},
+				{Key: "maxptime", Value: "20"},
 				{Key: "sendrecv"},
 			},
 		}, offer)
@@ -735,6 +742,7 @@ a=rtpmap:101 telephone-event/8000
 a=sendrecv
 a=rtcp:59237
 a=ptime:20
+a=maxptime:20
 `,
 			wantErr: false,
 		},
@@ -752,6 +760,7 @@ a=rtpmap:8 PCMA/8000
 a=rtpmap:101 telephone-event/8000
 a=fmtp:101 0-16
 a=ptime:20
+a=maxptime:20
 a=sendrecv
 `,
 			wantErr: true,
@@ -770,6 +779,7 @@ a=rtpmap:8 PCMA/8000
 a=rtpmap:101 telephone-event/8000
 a=fmtp:101 0-16
 a=ptime:20
+a=maxptime:20
 a=sendrecv
 `,
 			wantErr: true,
@@ -787,6 +797,7 @@ c=IN IP4
 a=rtpmap:0 PCMU/8000
 a=rtpmap:101 telephone-event/8000
 a=ptime:20
+a=maxptime:20
 a=sendrecv
 `,
 			wantErr: false,
@@ -802,6 +813,7 @@ m=audio 1234 RTP/AVP 0 101
 a=rtpmap:0 PCMU/8000
 a=rtpmap:101 telephone-event/8000
 a=ptime:20
+a=maxptime:20
 a=sendrecv
 `,
 			wantErr: false,
@@ -819,6 +831,7 @@ m=audio 1234 RTP/AVP 0 101
 a=rtpmap:0 PCMU/8000
 a=rtpmap:101 telephone-event/8000
 a=ptime:20
+a=maxptime:20
 a=sendrecv
 `,
 			wantErr: false,
@@ -852,6 +865,7 @@ c=IN IP4
 a=rtpmap:0 PCMU/8000
 a=rtpmap:101 telephone-event/8000
 a=ptime:20
+a=maxptime:20
 a=sendrecv
 `
 
@@ -1013,6 +1027,7 @@ a=rtpmap:0 PCMU/8000
 a=rtpmap:101 telephone-event/8000
 a=sendrecv
 a=ptime:20
+a=maxptime:20
 `
 
 	t.Run("AcceptsOther", func(t *testing.T) {
