@@ -264,7 +264,7 @@ func encodeAMRFrame(t *testing.T, audio *AudioConfig, format amrwbcgo.Format) am
 	return p
 }
 
-// As the offerer, the answer's mode-set binds the encoder (RFC 4867 8.3.1). INC-1066 was a peer
+// As the offerer, the answer's mode-set binds the encoder (RFC 4867 8.3.1). We've seen a peer
 // that only took low modes; an answer without a mode-set (pjsua omits it) leaves all modes open.
 func TestAMRWBOffererAppliesAnswerModeSet(t *testing.T) {
 	for _, c := range []struct {
@@ -304,7 +304,7 @@ func TestAMRWBOffererAppliesAnswerModeSet(t *testing.T) {
 	}
 }
 
-// Telnyx offers AMR-WB twice: bandwidth-efficient first, then octet-aligned. Take the first.
+// Some carriers offer AMR-WB twice: bandwidth-efficient first, then octet-aligned. Take the first.
 func TestAMRWBAnswerTelnyxBothFormats(t *testing.T) {
 	codecs := media.NewCodecSet()
 	codecs.SetEnabled(amrwb.SDPNameOnly, true)

@@ -355,7 +355,7 @@ func TestEncodeOnePayloadPerFrame(t *testing.T) {
 			if len(p.Frames) != 1 {
 				t.Errorf("format %d: payload %d has %d frames", format, i, len(p.Frames))
 			}
-			// pjmedia obeys any CMR it receives, so we never request a mode.
+			// We never request a mode, peers may switch to any CMR they receive.
 			if p.CMR != amrwb.CMRNoRequest {
 				t.Errorf("format %d: payload %d has CMR %d", format, i, p.CMR)
 			}
