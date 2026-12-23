@@ -29,6 +29,8 @@ import (
 
 	"github.com/pion/sdp/v3"
 
+	"github.com/livekit/protocol/utils/options"
+
 	"github.com/livekit/media-sdk"
 	"github.com/livekit/media-sdk/dtmf"
 	"github.com/livekit/media-sdk/rtp"
@@ -140,7 +142,7 @@ func appendCryptoProfiles(attrs []sdp.Attribute, profiles []srtp.Profile) []sdp.
 
 // OfferMediaWith creates a new SDP media description with a given codec set, public IP address and listening port.
 func OfferMediaWith(s *media.CodecSet, rtpListenerPort int, encrypted Encryption, opts ...NegotiationOption) (MediaDesc, *sdp.MediaDescription, error) {
-	opt := newOptions(opts)
+	opt := options.New[Options](opts)
 
 	// Static compiler check for frame duration hardcoded below.
 	var _ = [1]struct{}{}[20*time.Millisecond-rtp.DefFrameDur]
@@ -320,14 +322,6 @@ func (o *Options) origin(def sdp.Origin) sdp.Origin {
 	return next
 }
 
-func newOptions(opts []NegotiationOption) *Options {
-	opt := &Options{}
-	for _, o := range opts {
-		o(opt)
-	}
-	return opt
-}
-
 type NegotiationOption func(*Options)
 
 func WithLocalProfiles(profiles []srtp.Profile) NegotiationOption {
@@ -348,7 +342,7 @@ func NewOfferWith(s *media.CodecSet, publicIp netip.Addr, rtpListenerPort int, e
 	}
 	offer := sdp.SessionDescription{
 		Version: 0,
-		Origin: newOptions(opts).origin(sdp.Origin{
+		Origin: options.New[Options](opts).origin(sdp.Origin{
 			Username:       "-",
 			SessionID:      sessId,
 			SessionVersion: sessId,
@@ -388,7 +382,7 @@ func NewOffer(publicIp netip.Addr, rtpListenerPort int, encrypted Encryption, op
 
 // Answer generates an SDP answer for an offer.
 func (d *Offer) Answer(publicIp netip.Addr, rtpListenerPort int, enc Encryption, opts ...NegotiationOption) (*Answer, *MediaConfig, error) {
-	opt := newOptions(opts)
+	opt := options.New[Options](opts)
 	audio, err := SelectAudio(d.MediaDesc, false)
 	if err != nil {
 		return nil, nil, err
@@ -502,7 +496,7 @@ func (d *Answer) apply(offer *Offer, enc Encryption, generateLocalSDP bool, opts
 	if err != nil {
 		return nil, nil, err
 	}
-	localSDP.Origin = newOptions(opts).origin(localSDP.Origin)
+	localSDP.Origin = options.New[Options](opts).origin(localSDP.Origin)
 	return mc, localSDP, nil
 }
 
