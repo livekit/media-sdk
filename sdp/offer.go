@@ -15,6 +15,7 @@
 package sdp
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
@@ -27,6 +28,8 @@ import (
 	"time"
 
 	"github.com/pion/sdp/v3"
+
+	"github.com/livekit/protocol/utils/options"
 
 	"github.com/livekit/media-sdk"
 	"github.com/livekit/media-sdk/dtmf"
@@ -139,10 +142,7 @@ func appendCryptoProfiles(attrs []sdp.Attribute, profiles []srtp.Profile) []sdp.
 
 // OfferMediaWith creates a new SDP media description with a given codec set, public IP address and listening port.
 func OfferMediaWith(s *media.CodecSet, rtpListenerPort int, encrypted Encryption, opts ...NegotiationOption) (MediaDesc, *sdp.MediaDescription, error) {
-	opt := &Options{}
-	for _, o := range opts {
-		o(opt)
-	}
+	opt := options.New[Options](opts)
 
 	// Static compiler check for frame duration hardcoded below.
 	var _ = [1]struct{}{}[20*time.Millisecond-rtp.DefFrameDur]
@@ -280,7 +280,48 @@ type Offer Description
 type Answer Description
 
 type Options struct {
-	Srtp srtp.Options
+	Srtp           srtp.Options
+	PreviousOrigin *sdp.Origin
+}
+
+// ParseOrigin returns the origin (the o= line) of a session description. It
+// does not parse the media lines, so a media type that Parse does not
+// accept is not an error.
+func ParseOrigin(data []byte) (sdp.Origin, error) {
+	// The session part ends at the first m= line.
+	if bytes.HasPrefix(data, []byte("m=")) {
+		data = nil
+	} else if i := bytes.Index(data, []byte("\nm=")); i >= 0 {
+		data = data[:i+1]
+	}
+	var desc sdp.SessionDescription
+	if err := desc.Unmarshal(data); err != nil {
+		return sdp.Origin{}, err
+	}
+	if desc.Origin == (sdp.Origin{}) {
+		return sdp.Origin{}, errors.New("sdp: no origin")
+	}
+	return desc.Origin, nil
+}
+
+// WithPreviousOrigin makes a new description continue an existing session.
+// prev is the origin of the last description that this side made. The new
+// description keeps it and adds 1 to its version (RFC 3264 section 8).
+func WithPreviousOrigin(prev sdp.Origin) NegotiationOption {
+	return func(o *Options) {
+		o.PreviousOrigin = &prev
+	}
+}
+
+// origin returns the previous origin with the next version, or def for the
+// first description of a session.
+func (o *Options) origin(def sdp.Origin) sdp.Origin {
+	if o.PreviousOrigin == nil {
+		return def
+	}
+	next := *o.PreviousOrigin
+	next.SessionVersion++
+	return next
 }
 
 type NegotiationOption func(*Options)
@@ -303,14 +344,14 @@ func NewOfferWith(s *media.CodecSet, publicIp netip.Addr, rtpListenerPort int, e
 	}
 	offer := sdp.SessionDescription{
 		Version: 0,
-		Origin: sdp.Origin{
+		Origin: options.New[Options](opts).origin(sdp.Origin{
 			Username:       "-",
 			SessionID:      sessId,
 			SessionVersion: sessId,
 			NetworkType:    "IN",
 			AddressType:    "IP4",
 			UnicastAddress: publicIp.String(),
-		},
+		}),
 		SessionName: "LiveKit",
 		ConnectionInformation: &sdp.ConnectionInformation{
 			NetworkType: "IN",
@@ -343,10 +384,7 @@ func NewOffer(publicIp netip.Addr, rtpListenerPort int, encrypted Encryption, op
 
 // Answer generates an SDP answer for an offer.
 func (d *Offer) Answer(publicIp netip.Addr, rtpListenerPort int, enc Encryption, opts ...NegotiationOption) (*Answer, *MediaConfig, error) {
-	opt := &Options{}
-	for _, o := range opts {
-		o(opt)
-	}
+	opt := options.New[Options](opts)
 	audio, err := SelectAudio(d.MediaDesc, false)
 	if err != nil {
 		return nil, nil, err
@@ -373,14 +411,14 @@ func (d *Offer) Answer(publicIp netip.Addr, rtpListenerPort int, enc Encryption,
 	mediaDesc := AnswerMedia(rtpListenerPort, audio, sprof)
 	answer := sdp.SessionDescription{
 		Version: 0,
-		Origin: sdp.Origin{
+		Origin: opt.origin(sdp.Origin{
 			Username:       "-",
 			SessionID:      d.SDP.Origin.SessionID,
 			SessionVersion: d.SDP.Origin.SessionID + 2,
 			NetworkType:    "IN",
 			AddressType:    "IP4",
 			UnicastAddress: publicIp.String(),
-		},
+		}),
 		SessionName: "LiveKit",
 		ConnectionInformation: &sdp.ConnectionInformation{
 			NetworkType: "IN",
@@ -425,11 +463,11 @@ func (d *Answer) Apply(offer *Offer, enc Encryption) (*MediaConfig, error) {
 }
 
 // Applies the answer to the offer and returns the negotiated MediaConfig and the offerer's local SDP bytes.
-func (d *Answer) ApplyWithLocal(offer *Offer, enc Encryption) (*MediaConfig, *sdp.SessionDescription, error) {
-	return d.apply(offer, enc, true)
+func (d *Answer) ApplyWithLocal(offer *Offer, enc Encryption, opts ...NegotiationOption) (*MediaConfig, *sdp.SessionDescription, error) {
+	return d.apply(offer, enc, true, opts...)
 }
 
-func (d *Answer) apply(offer *Offer, enc Encryption, generateLocalSDP bool) (*MediaConfig, *sdp.SessionDescription, error) {
+func (d *Answer) apply(offer *Offer, enc Encryption, generateLocalSDP bool, opts ...NegotiationOption) (*MediaConfig, *sdp.SessionDescription, error) {
 	audio, err := SelectAudio(d.MediaDesc, true)
 	if err != nil {
 		return nil, nil, err
@@ -460,6 +498,7 @@ func (d *Answer) apply(offer *Offer, enc Encryption, generateLocalSDP bool) (*Me
 	if err != nil {
 		return nil, nil, err
 	}
+	localSDP.Origin = options.New[Options](opts).origin(localSDP.Origin)
 	return mc, localSDP, nil
 }
 
