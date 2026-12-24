@@ -17,7 +17,6 @@ package media
 import (
 	"fmt"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -188,7 +187,6 @@ func NewWriteCloserSwitch[T any](sampleRate int) *WriteCloserSwitch[T] {
 // All writers must agree on the sample rate.
 type WriteCloserSwitch[T any] struct { // msdk.WriteCloser[T]
 	sampleRate atomic.Int32 // Prevents changing sample rate after the switch is created
-	mu         sync.RWMutex // Read-held by writes, so Swap and Close wait for them
 	w          atomic.Pointer[WriteCloser[T]]
 }
 
@@ -210,8 +208,6 @@ func (s *WriteCloserSwitch[T]) SampleRate() int {
 }
 
 func (s *WriteCloserSwitch[T]) WriteSample(sample T) error {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
 	w := s.w.Load()
 	if w == nil {
 		return nil
@@ -220,8 +216,6 @@ func (s *WriteCloserSwitch[T]) WriteSample(sample T) error {
 }
 
 func (s *WriteCloserSwitch[T]) Close() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	w := s.w.Load()
 	if w == nil {
 		return nil
@@ -237,14 +231,11 @@ func (s *WriteCloserSwitch[T]) Get() WriteCloser[T] {
 	return *ptr
 }
 
-// Swap sets an underlying writer and returns the old one, once no write uses it.
+// Swap sets an underlying writer and returns the old one.
 // Caller is responsible for closing the old writer.
-// Must not be called from a write to this switch.
 // When switch sample rate is unset, it is set to the new writer's sample rate.
 // If sample rate is already set, this method panics on sample rate mismatch.
 func (s *WriteCloserSwitch[T]) Swap(w WriteCloser[T]) WriteCloser[T] {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	var old *WriteCloser[T]
 	if w != nil {
 		newRate := int32(w.SampleRate())

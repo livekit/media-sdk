@@ -16,7 +16,6 @@ package mixer
 
 import (
 	"fmt"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -291,40 +290,5 @@ func TestStopUnblocksOutputChannel(t *testing.T) {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("mixOnce still blocked after Stop")
-	}
-}
-
-// closeCheckWriter is slow to write, and counts writes after Close.
-type closeCheckWriter struct {
-	closed, late atomic.Bool
-}
-
-func (w *closeCheckWriter) String() string  { return "closeCheckWriter" }
-func (w *closeCheckWriter) SampleRate() int { return 8000 }
-func (w *closeCheckWriter) Close() error {
-	w.closed.Store(true)
-	return nil
-}
-func (w *closeCheckWriter) WriteSample(msdk.PCM16Sample) error {
-	time.Sleep(time.Millisecond)
-	if w.closed.Load() {
-		w.late.Store(true)
-	}
-	return nil
-}
-
-func TestStopWaitsForWrites(t *testing.T) {
-	for _, opts := range map[string][]MixerOptions{
-		"direct":  nil,
-		"channel": {WithOutputChannel()},
-	} {
-		w := &closeCheckWriter{}
-		m, err := NewMixer(w, time.Millisecond, 1, opts...)
-		require.NoError(t, err)
-		time.Sleep(20 * time.Millisecond) // mixes are written by now
-		m.Stop()
-		w.Close()
-		time.Sleep(10 * time.Millisecond)
-		require.False(t, w.late.Load(), "write after Stop returned")
 	}
 }

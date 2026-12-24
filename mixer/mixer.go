@@ -82,7 +82,6 @@ type Mixer struct {
 
 	lastMixEndTs time.Time
 	stopped      core.Fuse
-	running      sync.WaitGroup
 	mixCnt       uint
 
 	// inputBufferFrames sets max number of frames that each mixer input will allow.
@@ -146,7 +145,7 @@ func NewMixer(out msdk.Writer[msdk.PCM16Sample], bufferDur time.Duration, channe
 	m.tickerDur = bufferDur
 	m.ticker = time.NewTicker(bufferDur)
 
-	m.running.Go(m.start)
+	go m.start()
 
 	return m, nil
 }
@@ -297,7 +296,7 @@ func (m *Mixer) writer() {
 
 func (m *Mixer) start() {
 	if m.outchan != nil {
-		m.running.Go(m.writer)
+		go m.writer()
 	}
 	defer m.ticker.Stop()
 	for {
@@ -310,12 +309,10 @@ func (m *Mixer) start() {
 	}
 }
 
-
 func (m *Mixer) Stop() {
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.stopped.Break()
-	m.mu.Unlock()
-	m.running.Wait()
 }
 
 func (m *Mixer) NewInput() *Input {

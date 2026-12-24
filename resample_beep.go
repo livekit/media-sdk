@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 )
 
 const beepQuality = 3
@@ -46,6 +47,7 @@ func newResampleWriterBeep(w WriteCloser[PCM16Sample], sampleRate int, opts *res
 }
 
 type resampleWriterBeep struct {
+	mu      sync.Mutex
 	w       WriteCloser[PCM16Sample]
 	r       *beepResampler
 	inbuf   PCM16Sample
@@ -64,6 +66,8 @@ func (w *resampleWriterBeep) SampleRate() int {
 }
 
 func (w *resampleWriterBeep) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	if w.r.srcEnded {
 		return errResamplerClosed
 	}
@@ -81,6 +85,8 @@ func (w *resampleWriterBeep) ReadSample(data PCM16Sample) (int, error) {
 }
 
 func (w *resampleWriterBeep) WriteSample(data PCM16Sample) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	if w.r.srcEnded {
 		return errResamplerClosed
 	}
