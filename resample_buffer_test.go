@@ -45,10 +45,11 @@ func TestFrameBufferWriteDoesNotAllocate(t *testing.T) {
 }
 
 // ReadSample consumes inbuf from the front, so appending the next write must not need a new array.
+// The lock is left out: CI swaps in go-deadlock's mutex, which allocates.
 func TestBeepWriterDoesNotAllocate(t *testing.T) {
-	w := newResampleWriterBeep(&chunkCounter{}, 8000, &resampleOptions{Channels: 1})
+	w := newResampleWriterBeep(&chunkCounter{}, 8000, &resampleOptions{Channels: 1}).(*resampleWriterBeep)
 	frame := make(PCM16Sample, 160)
-	require.Zero(t, testing.AllocsPerRun(100, func() { _ = w.WriteSample(frame) }))
+	require.Zero(t, testing.AllocsPerRun(100, func() { _ = w.writeSample(frame) }))
 }
 
 // Close may come while another goroutine writes, as when a switch hands the writer back.

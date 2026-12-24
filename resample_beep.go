@@ -87,6 +87,10 @@ func (w *resampleWriterBeep) ReadSample(data PCM16Sample) (int, error) {
 func (w *resampleWriterBeep) WriteSample(data PCM16Sample) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	return w.writeSample(data)
+}
+
+func (w *resampleWriterBeep) writeSample(data PCM16Sample) error {
 	if w.r.srcEnded {
 		return errResamplerClosed
 	}
