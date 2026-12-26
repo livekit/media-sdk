@@ -35,10 +35,14 @@ func Resample(dst PCM16Sample, dstSampleRate int, src PCM16Sample, srcSampleRate
 		return append(dst, src...)
 	}
 	opt := newResampleOptions(opts)
-	if opt.Predictable {
+	switch opt.Resampler {
+	case ResamplerSpeex:
+		return resampleBufferSpeex(dst, dstSampleRate, src, srcSampleRate, &opt)
+	case ResamplerBeep:
 		return resampleBufferBeep(dst, dstSampleRate, src, srcSampleRate, &opt)
+	default:
+		return resampleBufferSoxr(dst, dstSampleRate, src, srcSampleRate, &opt)
 	}
-	return resampleBuffer(dst, dstSampleRate, src, srcSampleRate, &opt)
 }
 
 func partialFrameErr(samples int) error {
@@ -88,7 +92,7 @@ func (b *frameBuffer) flush(w PCM16Writer) error {
 }
 
 // soxr rounds its total to nearest, so the last chunk absorbs output the queue did not account for.
-// With no chunk left, as when beep rounds up, the remainder goes out alone.
+// With no chunk left, as when beep rounds up or speex pushes out its delay, the remainder goes out alone.
 func (b *frameBuffer) drain(w PCM16Writer) error {
 	var last error
 	rest := b.buf
@@ -109,10 +113,36 @@ func (b *frameBuffer) drain(w PCM16Writer) error {
 	return last
 }
 
+// Resampler is the algorithm behind Resample and ResampleWriter.
+// Without cgo, soxr and speex fall back to beep.
+type Resampler int
+
+const (
+	// ResamplerSoxr is libsoxr at low quality. It answers in DFT blocks, so a stream lags by 20-60 ms.
+	ResamplerSoxr Resampler = iota
+	// ResamplerSpeex is the speexdsp resampler. It answers every write in full, behind a fixed delay
+	// set by WithSpeexQuality: at the default, 10 ms at 8 kHz, or 5 ms between 16 and 48 kHz.
+	ResamplerSpeex
+	// ResamplerBeep is a pure Go resampler whose output does not depend on the build.
+	ResamplerBeep
+)
+
+func (r Resampler) String() string {
+	switch r {
+	case ResamplerSoxr:
+		return "soxr"
+	case ResamplerSpeex:
+		return "speex"
+	case ResamplerBeep:
+		return "beep"
+	}
+	return fmt.Sprintf("Resampler(%d)", int(r))
+}
+
 type ResampleOption func(opts *resampleOptions)
 
 func newResampleOptions(opts []ResampleOption) resampleOptions {
-	opt := resampleOptions{Channels: 1}
+	opt := resampleOptions{Channels: 1, SpeexQuality: 8}
 	for _, o := range DefaultResampleOptions {
 		o(&opt)
 	}
@@ -132,10 +162,36 @@ func WithResampleChannels(channels int) ResampleOption {
 	}
 }
 
-func WithPredictableResample(enable bool) ResampleOption {
-	return func(opts *resampleOptions) {
-		opts.Predictable = enable
+// WithResampler picks the algorithm. The default is soxr.
+func WithResampler(r Resampler) ResampleOption {
+	switch r {
+	case ResamplerSoxr, ResamplerSpeex, ResamplerBeep:
+	default:
+		panic(fmt.Errorf("resample: unknown resampler: %v", r))
 	}
+	return func(opts *resampleOptions) {
+		opts.Resampler = r
+	}
+}
+
+// WithSpeexQuality sets speex's quality, 0-10; other resamplers ignore it. The default, 8, is flat to
+// 0.96 of Nyquist behind 10 ms of delay at 8 kHz. 5 costs about half the CPU and half the delay, but droops
+// 1.8 dB at 0.9 of Nyquist. 10 doubles the CPU of 8 for SNR beyond what anyone hears.
+func WithSpeexQuality(q int) ResampleOption {
+	if q < 0 || q > 10 {
+		panic(fmt.Errorf("resample: invalid speex quality: %d", q))
+	}
+	return func(opts *resampleOptions) {
+		opts.SpeexQuality = q
+	}
+}
+
+// Deprecated: use WithResampler(ResamplerBeep), or WithResampler(ResamplerSoxr) for false.
+func WithPredictableResample(enable bool) ResampleOption {
+	if enable {
+		return WithResampler(ResamplerBeep)
+	}
+	return WithResampler(ResamplerSoxr)
 }
 
 func WithResampleDump(inputName, outputName string) ResampleOption {
@@ -146,10 +202,11 @@ func WithResampleDump(inputName, outputName string) ResampleOption {
 }
 
 type resampleOptions struct {
-	Channels    int
-	Predictable bool
-	DumpInput   string
-	DumpOutput  string
+	Channels     int
+	Resampler    Resampler
+	SpeexQuality int
+	DumpInput    string
+	DumpOutput   string
 }
 
 // ResampleWriter returns a new writer that expects samples of a given sample rate
@@ -176,8 +233,12 @@ func ResampleWriter(w PCM16Writer, sampleRate int, opts ...ResampleOption) (w2 P
 			w2 = DumpWriterPCM16(file, w2)
 		}()
 	}
-	if opt.Predictable {
+	switch opt.Resampler {
+	case ResamplerSpeex:
+		return newResampleWriterSpeex(w, sampleRate, &opt)
+	case ResamplerBeep:
 		return newResampleWriterBeep(w, sampleRate, &opt)
+	default:
+		return newResampleWriterSoxr(w, sampleRate, &opt)
 	}
-	return newResampleWriter(w, sampleRate, &opt)
 }
